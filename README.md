@@ -1,0 +1,209 @@
+# blobsql
+
+A serverless SQLite database engine on cloud object storage, in the
+Cloud Backed SQLite (CBS) format. Storage backends: any S3-compatible
+endpoint (Hetzner, OVHcloud, Scaleway, Exoscale, ...), Azure Blob Storage,
+Google Cloud Storage, or a local directory for development. All backends
+are stdlib-only Python with their own wire-format signers; changing provider
+is a configuration change only.
+
+## Design
+
+**Writes are serverless.** A writer is an ephemeral process (e.g. a function
+invocation): it takes a lease, writes to a local SQLite file, uploads changed
+blocks, commits the manifest with an ETag compare-and-swap, and releases the
+lease. No daemon, no long-lived server.
+
+**Reads are cached infinitely.** Blocks are immutable and content-addressed
+(block id = MD5 of contents + random suffix). Readers store every fetched
+block in a local content-addressed cache that never expires and is safe to
+share across processes. Once a block is cached, it is never fetched again,
+so steady-state reads are local-disk reads.
+
+**Storage format** follows CBS (`manifest.bcv` binary format v4 plus
+`<blockid>.bcv` block files), so a container written here is readable by the
+upstream `blockcachevfs` tooling and vice versa.
+
+**Manifest commit is atomic** via `If-Match: <etag>` on the manifest PUT. A
+commit either lands entirely or not at all; losers of the CAS race retry
+after re-polling.
+
+### Storage backends
+
+One `BlobStore` interface, four implementations (`blobsql/backends.py`):
+
+* `fs://` - local directory (dev/tests; emulates write-only multiversion).
+* `s3://` - any S3-compatible endpoint, own SigV4 signer (path-style).
+* `az://` - Azure Blob Storage, Shared Key authorization.
+* `gs://` - Google Cloud Storage XML API, GOOG4-HMAC-SHA256
+  interoperability keys.
+
+All are write-only and multiversion (the engine assumes both):
+
+* every PUT creates a new immutable version; nothing mutates in place,
+* conditional writes: ETag CAS (`If-Match`) and create-if-absent
+  (`If-None-Match: *`). GCS has no ETag preconditions, so the backend reports
+  the object *generation number* as both etag and version id and maps the
+  engine's CAS onto `x-goog-if-generation-match`.
+* versioned get/head/delete (`versionId` / `versionid` / `generation`),
+  which is what makes timepoint reads possible.
+
+One semantic difference from S3: Azure and GCS have no delete-marker
+objects. A version-less DELETE *archives* the current version (the blob then
+has no live version; old versions stay readable). The engine only relies on
+get/head returning NotFound for a deleted current version, which all
+backends provide.
+
+URIs:
+
+    fs:///path/to/dir
+    s3://bucket?endpoint=https%3A%2F%2Fs3.example.cloud&region=eu-central-1&access_key=AK&secret_key=SK
+    az://container?account=myaccount&key=<base64-account-key>
+         [&endpoint=https%3A%2F%2Fmyaccount.blob.core.windows.net]
+         [&path_style=true]        # Azurite/emulator: http://host:10000/<account>/...
+    gs://bucket?access_key=GOOG...&secret_key=<hmac-secret>
+         [&endpoint=https%3A%2F%2Fstorage.googleapis.com] [&location=auto]
+
+Azure needs blob versioning enabled on the account (the dev server emulates
+it; `enable_versioning()` issues Set Blob Service Properties). GCS needs
+Object Versioning enabled on the bucket (`PUT ?versioning`).
+
+### Layout of a container (bucket)
+
+    manifest.bcv          binary manifest v4 (databases -> block lists, delete-list)
+    bcv_kv.bcv            reserved: coordination KV store (SQLite db)
+    <BLOCKID>.bcv         one object per 4 MiB block, blockid = md5(block) || random
+    .leases/<db>.json     write leases (atomic create-if-absent)
+    <prefix>/_delta_log/  Delta Lake transaction logs (see below)
+
+### Delta chains and compaction
+
+Writes are full-block-list replacements by default. With `--delta` a write
+appends a sparse layer: a new manifest entry whose block list records only the
+blocks that differ from its parent's image (CBS parent-delta format). A
+logical database is therefore a chain: base + delta layers, addressed by a
+monotonic version number that is a stable timepoint.
+
+    blobsql write --delta app.db v2.sql     # append sparse layer
+    blobsql query --at-version 2 app.db "SELECT ..."   # timepoint read
+    blobsql compact app.db                  # serverless compaction
+    blobsql history app.db                  # show the chain
+
+`compact` is an ephemeral, lease-holding job (safe from a function/batch
+worker). It resolves the image at a chain timepoint, writes a NEW full base
+entry for that exact image (referencing already-stored, content-addressed
+blocks — no block data moves), re-parents newer delta layers onto the new
+base, and retires the superseded entries into the delete-list. Timepoints at
+or above the compaction version keep resolving; older history is reclaimed
+by `cleanup`. The store's multiversion semantics also give container
+timepoints: `query --at-manifest <version-id>` reads the container as of any
+historical manifest version.
+
+### Delta Lake export (Spark-compatible)
+
+`export-delta` writes a Spark-compatible Delta Lake table (Parquet part files
++ `_delta_log/NNNN.json` transaction log) from every user table of a
+database. The export is fully serverless and daemon-less:
+
+* Each invocation is a one-shot, idempotent, crash-safe tick: it exports the
+  newest committed chain version newer than the one the log already covers,
+  appends one log version (create-if-absent PUT — exactly one wins if several
+  invocations race), and exits. Schedule it from cron/Lambda, or run
+  `export-delta-daemon --interval N` for a local loop.
+* Incremental: the log's `metaData.exportVersion` records the covered
+  chain version; a tick with nothing new is a no-op.
+* Append semantics: each tick adds new part files (content-addressed, so
+  identical data is deduplicated for free) without removing old ones — the
+  Delta table accumulates generations like an append-only log. Spark reads
+  the union.
+* Point-in-time: `--at-version V` / `--at-manifest ID` pin the export to a
+  timepoint (an independent log prefix is recommended for pinned exports).
+* `export-delta-all` ticks every database in the container.
+
+    blobsql export-delta --prefix delta/app.db app.db       # one tick
+    blobsql export-delta-all                                # tick all DBs
+    blobsql export-delta-daemon --prefix delta/app.db --interval 60 app.db
+
+The Parquet writer/reader and the Delta log format are implemented in this
+repository (stdlib only): PLAIN encoding, OPTIONAL columns, GZIP or
+uncompressed, Data Page V1, Thrift compact protocol. SQLite types map to
+Spark types (INTEGER→integer, BIGINT→long, REAL/FLOAT/DOUBLE→double,
+TEXT/VARCHAR→string, BOOLEAN→boolean, BLOB→binary).
+
+### Concurrency
+
+Two write modes, both serverless:
+
+**Phase 1 (lease + manifest CAS):** single writer per database, enforced by
+a storage-native lease object (create-if-absent PUT with a TTL; renewed by
+CAS on a token). Writers on disjoint tablespaces can commit concurrently
+(the lease covers only the domains those tablespaces live on).
+
+**Phase 2 (WAL mode, `wal=True`):** high-throughput concurrent writes via a
+write-ahead log on blob storage. Writers append a WAL entry
+(`_wal/<db>/<seq:020d>.json`, create-if-absent PUT — no lease, no manifest
+CAS) and return immediately. A serverless applier (`apply_wal`) folds
+pending entries into the manifest in batches with one CAS commit.
+
+* WAL key is seq-only (`_wal/<db>/<seq:020d>.json`): create-if-absent on this
+  key is an atomic seq allocation across processes — only one writer can
+  claim a given seq; the loser retries with seq+1. The writer id lives inside
+  the entry JSON, not in the key.
+* Entries are full (first write or non-delta write) or delta (sparse
+  overrides against the effective state: committed tip + pending WAL tail).
+* Delta writers snapshot the effective state at session start (under the
+  container lock) and detect staleness after append: if any pending entry
+  with seq < theirs appeared since the snapshot, or any entry from their
+  snapshot vanished, the writer deletes its entry and raises
+  `WalSnapshotStale`. The caller retries the whole session.
+* The applier is an ephemeral, lease-holding job (same pattern as
+  compaction). Crash-safe: the manifest CAS makes entries + `wal_seq` +
+  applied-ring atomic. Stranded entries (seq <= wal_seq but not in the
+  applied ring) are folded in by the next tick's repair pass.
+* The applied ring (bounded to the newest 1024 (seq, writer) pairs) lets a
+  writer verify after its PUT that its entry landed (not stranded).
+* Applied entries are GC'd eagerly after the commit; `cleanup()` reclaims
+  any that survive (e.g. applier crashed between commit and GC).
+* Readers fold the pending WAL tail in-memory for fresh reads (opt-out with
+  `--no-wal-tail`). Timepoint reads never apply the tail.
+* Writers can opportunistically self-apply (`wal_self_apply_threshold`):
+  after appending, if the WAL tail has grown past the threshold, the
+  session runs one apply tick on exit.
+* Read-your-writes (`consistency="strong"`) reads the WAL entry back from
+  storage and verifies it.
+* Phase 1 and Phase 2 interop freely: WAL writes build on Phase 1 commits
+  and vice versa.
+* Any number of concurrent readers. Readers poll the manifest (cheap GET,
+  conditional on ETag) to discover new commits; already-cached blocks are
+  never re-fetched, so a commit never invalidates a reader's cache.
+* Orphan blocks (uploaded but never committed) and blocks on the
+  manifest delete-list are reclaimed by `cleanup`.
+
+The `FileSystemBackend` uses `flock(2)` cross-process locks for conditional
+writes (If-None-Match / If-Match) to match the server-side atomicity of
+S3/Azure/GCS.
+
+### CLI (Phase 2)
+
+```
+blobsql write app.db init.sql --wal              # append WAL entry
+blobsql write app.db data.sql --wal --delta      # delta WAL entry
+blobsql write app.db data.sql --wal --wal-self-apply 5  # self-apply at >=5 pending
+blobsql apply app.db                             # fold WAL into manifest
+blobsql wal-list app.db                          # list pending WAL entries
+blobsql query app.db "SELECT ..."                # includes WAL tail by default
+blobsql query app.db "SELECT ..." --no-wal-tail  # committed state only
+```
+
+The CLI `write` command automatically retries on `WalSnapshotStale` and
+`IntegrityError` (the working copy may include a concurrent writer's
+pending WAL entry).
+
+## License
+
+blobsql is released under the MIT License. See the `LICENSE` file for the
+full text (Copyright (c) 2026 blobsql authors).
+
+Everything in this repository is MIT-licensed and written for this project.
+SQLite itself is public domain (sqlite.org/copyright.html). No third-party
+runtime dependencies: Python standard library only.
