@@ -174,6 +174,25 @@ def main(argv=None) -> int:
 
     tl = sub.add_parser("tablespace-list", help="show tablespace assignments")
 
+    s = sub.add_parser("serve", help="serve databases over a wire protocol "
+                                     "(PostgreSQL frontend; the SQLite CLI "
+                                     "and Python API are unchanged)")
+    s.add_argument("--host", default="127.0.0.1")
+    s.add_argument("--port", type=int, default=5432)
+    s.add_argument("--protocol", choices=["pgwire"], default="pgwire",
+                   help="wire protocol frontend (further dialects planned)")
+    s.add_argument("--auth", choices=["trust", "password", "md5"],
+                   default="trust")
+    s.add_argument("--user", default=None,
+                   help="user name for password/md5 auth (default: any user "
+                        "name is accepted with the shared password)")
+    s.add_argument("--password", default=None,
+                   help="password for password/md5 auth "
+                        "(or BLOBSQL_SERVE_PASSWORD)")
+    s.add_argument("--snapshots", default=None,
+                   help="directory for materialized read snapshots "
+                        "(default: a fresh temp directory)")
+
     args = p.parse_args(argv)
     container, _cfg = _load_config(args)
 
@@ -312,6 +331,43 @@ def main(argv=None) -> int:
                for ts in container.tablespaces()]
         print(json.dumps({"domains": container.domain_names(),
                           "tablespaces": out}, indent=2))
+    elif args.cmd == "serve":
+        import tempfile
+        import time as _time
+        from .cache import BlockCache
+        from .serve import Backend, Server
+        from .serve.pgwire import PGHandler
+        if container.cache is None:
+            # readers materialize snapshots through the block cache
+            container.cache = BlockCache(
+                tempfile.mkdtemp(prefix="blobsql-serve-cache-"))
+        snapdir = args.snapshots or tempfile.mkdtemp(prefix="blobsql-serve-snap-")
+        password = args.password or os.environ.get("BLOBSQL_SERVE_PASSWORD")
+        users: dict[str, str] = {}
+        default_password = None
+        if args.auth != "trust":
+            if not password:
+                sys.exit("error: --auth password/md5 requires --password "
+                         "(or BLOBSQL_SERVE_PASSWORD)")
+            if args.user:
+                users = {args.user: password}
+            else:
+                default_password = password
+        backend = Backend(container, snapdir, auth=args.auth, users=users,
+                          default_password=default_password)
+        handler = {"pgwire": PGHandler}[args.protocol]
+        server = Server(backend, handler, args.host, args.port)
+        port = server.start()
+        dbs = ", ".join(backend.list_databases()) or "none"
+        print(f"blobsql serve: {args.protocol} on {args.host}:{port} "
+              f"(auth={args.auth}, databases: {dbs})", flush=True)
+        try:
+            while True:
+                _time.sleep(3600)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.stop()
     return 0
 
 
