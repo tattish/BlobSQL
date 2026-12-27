@@ -3,6 +3,7 @@ __pycache__/
 *.egg-info/
 .pytest_cache/
 .vscode/
+.venv/
 .phase2-incoming/
 raw.txt
 sqlitecloud.tar.gz
