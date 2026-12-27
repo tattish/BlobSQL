@@ -255,26 +255,37 @@ class WriteSession:
                 # implicit commit on clean exit without explicit commit()
                 self.commit()
         finally:
-            if self.lease is not None:
-                try:
-                    self.container.release_lease(self.db_name, self.lease)
-                except Exception:
-                    pass
-            # opportunistic self-apply: if the WAL tail has grown past the
-            # threshold, fold it into the manifest now. The session holds no
-            # lease in WAL mode, so apply_wal can take its own.
-            if (exc_type is None and self.wal and self.committed
-                    and self.wal_self_apply_threshold > 0):
-                try:
-                    pending = self.container.wal_pending(self.db_name)
-                    if len(pending) >= self.wal_self_apply_threshold:
-                        self.container.apply_wal(self.db_name)
-                except Exception:
-                    pass  # best effort: the next tick (cron/applier) catches up
-            if self.workdir is not None:
-                import shutil
-                shutil.rmtree(self.workdir, ignore_errors=True)
+            self._cleanup(exc_type is None)
         return False
+
+    def abort(self) -> None:
+        """Roll back: release the lease and discard the working copy without
+        committing. Use instead of relying on __exit__ when the caller wants
+        an explicit rollback (e.g. a SQL ROLLBACK in a wire frontend)."""
+        self._cleanup(clean=False)
+
+    def _cleanup(self, clean: bool) -> None:
+        if self.lease is not None:
+            try:
+                self.container.release_lease(self.db_name, self.lease)
+            except Exception:
+                pass
+            self.lease = None
+        # opportunistic self-apply: if the WAL tail has grown past the
+        # threshold, fold it into the manifest now. The session holds no
+        # lease in WAL mode, so apply_wal can take its own.
+        if (clean and self.wal and self.committed
+                and self.wal_self_apply_threshold > 0):
+            try:
+                pending = self.container.wal_pending(self.db_name)
+                if len(pending) >= self.wal_self_apply_threshold:
+                    self.container.apply_wal(self.db_name)
+            except Exception:
+                pass  # best effort: the next tick (cron/applier) catches up
+        if self.workdir is not None:
+            import shutil
+            shutil.rmtree(self.workdir, ignore_errors=True)
+            self.workdir = None
 
     def _snapshot_effective_state(self):
         """Atomically snapshot the effective state for a WAL-mode session:

@@ -1,10 +1,10 @@
 """Tests for the PostgreSQL wire frontend (blobsql.serve.pgwire).
 
-Stdlib-only: a minimal PostgreSQL client speaks the simple query protocol
-directly over a socket, so no psycopg dependency is needed. The tests also
-verify the durability property: writes committed through the server are
-readable straight from the container (bypassing the server), proving the
-server holds no authoritative state.
+Stdlib-only: a minimal PostgreSQL client speaks the simple and extended
+query protocols directly over a socket, so no psycopg dependency is needed.
+The tests also verify the durability property: writes committed through the
+server are readable straight from the container (bypassing the server),
+proving the server holds no authoritative state.
 """
 
 import hashlib
@@ -19,7 +19,8 @@ from blobsql.cache import BlockCache
 from blobsql.engine import Container
 from blobsql.reader import Reader
 from blobsql.serve import Backend, Server
-from blobsql.serve.pgwire import OID_BYTEA, OID_FLOAT8, OID_INT8, OID_TEXT, PGHandler
+from blobsql.serve.pgwire import (OID_BYTEA, OID_FLOAT8, OID_INT8, OID_TEXT,
+                                  PGHandler)
 
 SSL_REQUEST = 80877103
 PROTO_V3 = 196608
@@ -33,11 +34,12 @@ class PgError(Exception):
 
 
 class PGClient:
-    """Minimal PostgreSQL simple-protocol client for tests."""
+    """Minimal PostgreSQL client (simple + extended protocols) for tests."""
 
     def __init__(self, port, user="test", database="testdb", password=None,
                  host="127.0.0.1", ssl_first=True):
         self.sock = socket.create_connection((host, port), timeout=15)
+        self.last_status = b"I"
         self._startup(user, database, password, ssl_first)
 
     # -- framing --------------------------------------------------------------
@@ -101,19 +103,18 @@ class PGClient:
             elif mtype == b"E":
                 raise PgError(*self._parse_error(payload))
             elif mtype == b"Z":
+                self.last_status = payload[:1]
                 return  # ReadyForQuery: startup complete
             # ParameterStatus (S) and BackendKeyData (K) are ignored
 
-    # -- queries -----------------------------------------------------------------
+    # -- message collection -------------------------------------------------------
 
-    def query(self, sql):
-        """Run a simple-protocol query; returns (columns, rows, tag).
+    def _collect_until_ready(self):
+        """Read messages until ReadyForQuery; raise a stored error after it.
 
-        columns: list of (name, type_oid); rows: list of raw byte values
-        (None for SQL NULL); tag: command tag string. Raises PgError after
-        the error response's ReadyForQuery has been consumed.
+        Returns (columns, rows, tag). columns: list of (name, type_oid);
+        rows: raw text-format byte values (None for SQL NULL).
         """
-        self._send_msg(b"Q", sql.encode() + b"\x00")
         columns, rows, tag = [], [], None
         error = None
         while True:
@@ -150,29 +151,53 @@ class PGClient:
             elif mtype == b"E":
                 error = PgError(*self._parse_error(payload))
             elif mtype == b"Z":
+                self.last_status = payload[:1]
                 if error is not None:
                     raise error
                 return columns, rows, tag
+            # ParseComplete/BindComplete/CloseComplete/NoData/ParameterDescription
+            # are ignored here
 
-    def send_extended(self):
-        """Send Parse + Sync (extended protocol) and read until ReadyForQuery."""
-        self._send_msg(b"P", b"\x00SELECT 1\x00" + struct.pack("!h", 0))
+    # -- queries -----------------------------------------------------------------
+
+    def query(self, sql):
+        """Simple-protocol query; returns (columns, rows, tag)."""
+        self._send_msg(b"Q", sql.encode() + b"\x00")
+        return self._collect_until_ready()
+
+    def execute_extended(self, sql, params=(), param_oids=None):
+        """Extended protocol: Parse/Bind/Describe(portal)/Execute/Sync.
+
+        params are sent in text format; param_oids declares their types
+        (0 = unspecified). Returns (columns, rows, tag).
+        """
+        param_oids = list(param_oids or [0] * len(params))
+        parse = (b"\x00" + sql.encode() + b"\x00"
+                 + struct.pack("!h", len(param_oids))
+                 + b"".join(struct.pack("!I", o) for o in param_oids))
+        self._send_msg(b"P", parse)
+        bind = b"\x00\x00"  # unnamed portal -> unnamed statement
+        bind += struct.pack("!h", 0)  # param formats: none = all text
+        bind += struct.pack("!h", len(params))
+        for v in params:
+            if v is None:
+                bind += struct.pack("!i", -1)
+            else:
+                b = v if isinstance(v, bytes) else str(v).encode()
+                bind += struct.pack("!i", len(b)) + b
+        bind += struct.pack("!h", 0)  # result formats: none = all text
+        self._send_msg(b"B", bind)
+        self._send_msg(b"D", b"P\x00")  # Describe portal
+        self._send_msg(b"E", b"\x00" + struct.pack("!i", 0))  # Execute
         self._send_msg(b"S", b"")  # Sync
-        responses = []
-        self.error = None
-        while True:
-            mtype, payload = self._read_message()
-            responses.append(mtype)
-            if mtype == b"E":
-                self.error = PgError(*self._parse_error(payload))
-            if mtype == b"Z":
-                return responses
+        return self._collect_until_ready()
 
-    def close(self):
-        try:
-            self._send_msg(b"X", b"")
-        except OSError:
-            pass
+    def close(self, terminate=True):
+        if terminate:
+            try:
+                self._send_msg(b"X", b"")
+            except OSError:
+                pass
         self.sock.close()
 
 
@@ -240,7 +265,7 @@ def _auth_server(tmp_path, auth):
     return server, port
 
 
-# -- tests ------------------------------------------------------------------------
+# -- simple protocol ---------------------------------------------------------------
 
 def test_select_returns_rows_and_types(served):
     _c, port, _snap = served
@@ -334,26 +359,12 @@ def test_empty_query(served):
         client.close()
 
 
-def test_extended_protocol_rejected_with_clear_error(served):
-    _c, port, _snap = served
-    client = PGClient(port)
-    try:
-        responses = client.send_extended()
-        assert b"E" in responses
-        assert client.error.code == "0A000"
-        # connection still usable afterwards (simple protocol)
-        columns, rows, _tag = client.query("SELECT 2 AS two")
-        assert decode_rows(columns, rows) == [[2]]
-    finally:
-        client.close()
-
-
-def test_explicit_transaction_rejected(served):
+def test_copy_from_stdin_not_yet_supported(served):
     _c, port, _snap = served
     client = PGClient(port)
     try:
         with pytest.raises(PgError) as err:
-            client.query("BEGIN")
+            client.query("COPY items FROM STDIN")
         assert err.value.code == "0A000"
     finally:
         client.close()
@@ -390,5 +401,198 @@ def test_ssl_refused_then_plain_startup(served):
     try:
         columns, rows, _tag = client.query("SELECT 3 AS three")
         assert decode_rows(columns, rows) == [[3]]
+    finally:
+        client.close()
+
+
+# -- extended query protocol ---------------------------------------------------------
+
+def test_extended_select_with_params(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, tag = client.execute_extended(
+            "SELECT id, name FROM items WHERE id = $1",
+            params=[2], param_oids=[OID_INT8])
+        assert decode_rows(columns, rows) == [[2, "pear"]]
+        assert tag == "SELECT 1"
+    finally:
+        client.close()
+
+
+def test_extended_insert_then_select(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        _c2, _r2, tag = client.execute_extended(
+            "INSERT INTO items (id, name, price) VALUES ($1, $2, $3)",
+            params=[3, "plum", 0.75],
+            param_oids=[OID_INT8, OID_TEXT, OID_FLOAT8])
+        assert tag == "INSERT 0 1"
+        columns, rows, _tag = client.execute_extended(
+            "SELECT id, name, price FROM items WHERE id = $1",
+            params=[3], param_oids=[OID_INT8])
+        assert decode_rows(columns, rows) == [[3, "plum", 0.75]]
+    finally:
+        client.close()
+
+
+def test_extended_params_inside_string_untouched(served):
+    """$1 inside a string literal must not be treated as a placeholder."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.execute_extended(
+            "SELECT '$1' AS literal, $1 AS val", params=[7],
+            param_oids=[OID_INT8])
+        assert decode_rows(columns, rows) == [["$1", 7]]
+    finally:
+        client.close()
+
+
+def test_extended_error_skips_to_sync(served):
+    """An extended-protocol error is followed by ReadyForQuery at Sync, and
+    the connection stays usable."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        with pytest.raises(PgError) as err:
+            client.execute_extended("SELEC 1")
+        assert err.value.code == "42601"
+        columns, rows, _tag = client.execute_extended("SELECT 5 AS five")
+        assert decode_rows(columns, rows) == [[5]]
+    finally:
+        client.close()
+
+
+def test_returning_rejected_at_parse(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        with pytest.raises(PgError) as err:
+            client.execute_extended(
+                "INSERT INTO items (id, name) VALUES ($1, $2) RETURNING id",
+                params=[9, "x"], param_oids=[OID_INT8, OID_TEXT])
+        assert err.value.code == "0A000"
+    finally:
+        client.close()
+
+
+# -- transactions ---------------------------------------------------------------------
+
+def test_transaction_begin_commit(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        _c1, _r1, tag = client.query("BEGIN")
+        assert tag == "BEGIN"
+        assert client.last_status == b"T"
+        client.query("CREATE TABLE tx (a INTEGER)")
+        client.query("INSERT INTO tx VALUES (1)")
+        # uncommitted: a second connection must not see the table
+        other = PGClient(port)
+        try:
+            with pytest.raises(PgError) as err:
+                other.query("SELECT a FROM tx")
+            assert err.value.code == "42P01"
+        finally:
+            other.close()
+        _c2, _r2, tag = client.query("COMMIT")
+        assert tag == "COMMIT"
+        assert client.last_status == b"I"
+        columns, rows, _tag = client.query("SELECT a FROM tx")
+        assert decode_rows(columns, rows) == [[1]]
+    finally:
+        client.close()
+
+
+def test_transaction_rollback(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("BEGIN")
+        client.query("CREATE TABLE rb (a INTEGER)")
+        client.query("INSERT INTO rb VALUES (1)")
+        _c1, _r1, tag = client.query("ROLLBACK")
+        assert tag == "ROLLBACK"
+        assert client.last_status == b"I"
+        with pytest.raises(PgError) as err:
+            client.query("SELECT a FROM rb")
+        assert err.value.code == "42P01"
+    finally:
+        client.close()
+
+
+def test_failed_transaction_rejects_until_rollback(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("BEGIN")
+        client.query("CREATE TABLE ft (a INTEGER UNIQUE)")
+        client.query("INSERT INTO ft VALUES (1)")
+        with pytest.raises(PgError) as err:
+            client.query("INSERT INTO ft VALUES (1)")
+        assert err.value.code == "23505"
+        assert client.last_status == b"E"
+        # further statements are rejected with 25P02
+        with pytest.raises(PgError) as err2:
+            client.query("SELECT a FROM ft")
+        assert err2.value.code == "25P02"
+        # COMMIT in a failed transaction rolls back
+        _c1, _r1, tag = client.query("COMMIT")
+        assert tag == "ROLLBACK"
+        with pytest.raises(PgError) as err3:
+            client.query("SELECT a FROM ft")
+        assert err3.value.code == "42P01"
+    finally:
+        client.close()
+
+
+def test_savepoint_and_rollback_to(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("BEGIN")
+        client.query("CREATE TABLE sp (a INTEGER)")
+        client.query("INSERT INTO sp VALUES (1)")
+        client.query("SAVEPOINT s1")
+        client.query("INSERT INTO sp VALUES (2)")
+        client.query("ROLLBACK TO s1")
+        client.query("COMMIT")
+        columns, rows, _tag = client.query("SELECT a FROM sp ORDER BY a")
+        assert decode_rows(columns, rows) == [[1]]
+    finally:
+        client.close()
+
+
+def test_connection_drop_rolls_back_open_transaction(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    client.query("BEGIN")
+    client.query("CREATE TABLE drop_tx (a INTEGER)")
+    client.query("INSERT INTO drop_tx VALUES (1)")
+    client.close(terminate=False)  # abrupt drop, no Terminate message
+    other = PGClient(port)
+    try:
+        with pytest.raises(PgError) as err:
+            other.query("SELECT a FROM drop_tx")
+        assert err.value.code == "42P01"
+    finally:
+        other.close()
+
+
+def test_transaction_via_extended_protocol(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.execute_extended("BEGIN")
+        assert client.last_status == b"T"
+        client.execute_extended("INSERT INTO items (id, name) VALUES ($1, $2)",
+                                params=[4, "fig"],
+                                param_oids=[OID_INT8, OID_TEXT])
+        client.execute_extended("COMMIT")
+        assert client.last_status == b"I"
+        columns, rows, _tag = client.query("SELECT name FROM items WHERE id = 4")
+        assert decode_rows(columns, rows) == [["fig"]]
     finally:
         client.close()

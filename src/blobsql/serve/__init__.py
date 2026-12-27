@@ -14,14 +14,16 @@ The core is dialect-agnostic so further frontends (MongoDB wire protocol,
 * :class:`Backend` maps a client-visible database name to a blobsql
   database, holds the auth configuration, and executes SQL through the
   existing reader/writer paths. Every frontend shares one Backend.
+* :class:`ConnectionState` is the per-connection transaction context
+  shared by the simple and extended protocol paths.
 * :class:`Server` is a generic threaded TCP server. A frontend only
   supplies a handler class ``handler(sock, backend)`` with a ``run()``
   method implementing its handshake and message loop.
 
 Current frontends:
 
-* :mod:`blobsql.serve.pgwire` - PostgreSQL wire protocol v3, simple query
-  protocol (extended protocol, explicit transactions and COPY are planned).
+* :mod:`blobsql.serve.pgwire` - PostgreSQL wire protocol v3 (simple and
+  extended query protocols, explicit transactions, COPY FROM STDIN).
 """
 
 from __future__ import annotations
@@ -45,18 +47,43 @@ from ..writer import WriteSession
 # a clear error rather than silently taking a write lease.
 READ_KEYWORDS = {"SELECT", "WITH", "EXPLAIN", "VALUES"}
 
-# Transaction control is rejected until frontends grow real transaction
-# support (a connection-held write session spanning statements).
-TX_KEYWORDS = {"BEGIN", "START", "COMMIT", "END", "ROLLBACK", "SAVEPOINT",
-               "RELEASE"}
+TX_BEGIN = {"BEGIN", "START"}
+TX_COMMIT = {"COMMIT", "END"}
+TX_KEYWORDS = TX_BEGIN | TX_COMMIT | {"ROLLBACK", "SAVEPOINT", "RELEASE"}
+
+# Single-writer topology (Saman control planes are single machines): a
+# connection may hold the write lease for a whole BEGIN..COMMIT span, so
+# explicit-transaction sessions get a generous TTL instead of contention
+# handling.
+TX_LEASE_TTL = 3600.0
 
 
-class UnsupportedStatement(Exception):
-    """A statement the frontends cannot serve yet."""
+class ServeError(Exception):
+    """Base class for errors carrying a PostgreSQL SQLSTATE code."""
+
+    sqlstate = "XX000"
 
 
-class UnknownDatabase(Exception):
-    """The client asked for a database name the container does not hold."""
+class UnsupportedStatement(ServeError):
+    sqlstate = "0A000"
+
+
+class UnknownDatabase(ServeError):
+    sqlstate = "3D000"
+
+
+class TransactionAborted(ServeError):
+    """Statement inside a failed transaction."""
+
+    sqlstate = "25P02"
+
+
+class DuplicateTransaction(ServeError):
+    sqlstate = "25001"
+
+
+class NoTransaction(ServeError):
+    sqlstate = "25P01"
 
 
 @dataclass
@@ -119,6 +146,64 @@ def split_statements(sql: str) -> list[str]:
     return [s for s in statements if s.strip().strip(";").strip()]
 
 
+_COPY_FROM_STDIN = re.compile(
+    r"^\s*COPY\s+(\S+?)(?:\s*\(([^)]*)\))?\s+FROM\s+STDIN\b", re.I | re.S)
+
+
+def parse_copy_from_stdin(sql: str) -> tuple[str, list[str] | None] | None:
+    """If sql is a COPY <table> [(cols)] FROM STDIN, return (table, cols).
+
+    Schema-qualified names keep only the table part if the schema is
+    "public"; other schemas are rejected (schema mapping is a later phase).
+    Returns None if the statement is not a COPY FROM STDIN.
+    """
+    m = _COPY_FROM_STDIN.match(_strip_leading_comments(sql))
+    if not m:
+        return None
+    table = m.group(1).strip().strip('"')
+    if "." in table:
+        schema, _, table = table.partition(".")
+        if schema.strip('"').lower() != "public":
+            raise UnsupportedStatement(
+                f"schema-qualified COPY is not supported yet: {m.group(1)}")
+    cols = None
+    if m.group(2):
+        cols = [c.strip().strip('"') for c in m.group(2).split(",")]
+    return table, cols
+
+
+class ConnectionState:
+    """Per-connection state shared by the simple and extended protocol paths.
+
+    Holds the explicit transaction (if any): one WriteSession whose lease
+    is held for the whole BEGIN..COMMIT span, plus its working-copy
+    connection. Dropping the connection rolls the transaction back.
+    """
+
+    def __init__(self, backend: "Backend", db_name: str, user: str):
+        self.backend = backend
+        self.db_name = db_name
+        self.user = user
+        self.tx: WriteSession | None = None
+        self.tx_conn: sqlite3.Connection | None = None
+        self.tx_failed = False
+
+    @property
+    def in_tx(self) -> bool:
+        return self.tx is not None
+
+    def status(self) -> bytes:
+        """ReadyForQuery status byte: I idle, T in transaction, E failed."""
+        if self.tx_failed:
+            return b"E"
+        return b"T" if self.in_tx else b"I"
+
+    def close(self) -> None:
+        """Roll back any open transaction (connection drop = rollback)."""
+        if self.in_tx:
+            self.backend.abort_tx(self)
+
+
 class Backend:
     """Dialect-agnostic execution backend shared by all wire frontends.
 
@@ -167,46 +252,188 @@ class Backend:
             return False
         return hmac.compare_digest(expected, password)
 
+    # -- transactions ------------------------------------------------------------
+
+    def begin_tx(self, state: ConnectionState) -> None:
+        if state.in_tx:
+            raise DuplicateTransaction(
+                "there is already a transaction in progress")
+        session = WriteSession(self.container, state.db_name,
+                               owner=state.user or None,
+                               consistency="strong",
+                               lease_ttl=TX_LEASE_TTL)
+        session.__enter__()
+        state.tx = session
+        state.tx_conn = session.connect()
+        state.tx_failed = False
+
+    def commit_tx(self, state: ConnectionState) -> str:
+        """Commit the explicit transaction; returns the command tag.
+
+        COMMIT outside a transaction is a no-op (PostgreSQL warns; we stay
+        silent). COMMIT inside a failed transaction rolls back and reports
+        "ROLLBACK", as PostgreSQL does.
+        """
+        if not state.in_tx:
+            return "COMMIT"
+        session, conn = state.tx, state.tx_conn
+        failed = state.tx_failed
+        state.tx = None
+        state.tx_conn = None
+        state.tx_failed = False
+        if failed:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            session.abort()
+            return "ROLLBACK"
+        try:
+            conn.commit()
+            conn.close()
+            session.commit()
+            session.__exit__(None, None, None)
+            return "COMMIT"
+        except Exception:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            session.abort()
+            raise
+
+    def abort_tx(self, state: ConnectionState) -> str:
+        """Roll back the explicit transaction; returns the command tag."""
+        if not state.in_tx:
+            return "ROLLBACK"
+        session, conn = state.tx, state.tx_conn
+        state.tx = None
+        state.tx_conn = None
+        state.tx_failed = False
+        try:
+            conn.close()
+        except Exception:
+            pass
+        session.abort()
+        return "ROLLBACK"
+
     # -- execution -------------------------------------------------------------
 
-    def execute(self, db_name: str, user: str, sql: str) -> list[Result]:
-        """Execute a (possibly multi-statement) query string.
+    def execute_batch(self, state: ConnectionState, sql: str) -> list[Result]:
+        """Execute a simple-protocol query string (possibly multi-statement).
 
-        All-read strings run on the read path (no lease, snapshot cache).
-        Anything containing a write runs as ONE implicit transaction on the
-        write path: a single serverless write session with one atomic
-        manifest commit - matching simple-protocol semantics where a
-        multi-statement query is one implicit transaction block (all or
-        nothing). Raises on the first failing statement; nothing is
-        committed then.
+        Without transaction-control keywords the whole batch keeps the
+        phase-1 semantics: all-read batches run on the read path, anything
+        containing a write runs as ONE implicit transaction (a single
+        serverless write session, one atomic manifest commit). With
+        transaction-control keywords (or inside an explicit transaction)
+        statements are dispatched one by one.
         """
-        if not self.has_database(db_name):
-            raise UnknownDatabase(db_name)
+        self._check_database(state.db_name)
         statements = split_statements(sql)
         if not statements:
             return []
         keywords = [first_keyword(s) for s in statements]
-        for kw in keywords:
-            if kw in TX_KEYWORDS:
-                raise UnsupportedStatement(
-                    f"explicit transactions are not supported yet ({kw}); "
-                    "run single statements in autocommit mode")
+        words = [lead_words(s, 2) for s in statements]
+        if any(kw in TX_KEYWORDS for kw in keywords):
+            return [self._dispatch(state, s, kw, w, None)
+                    for s, kw, w in zip(statements, keywords, words)]
+        if state.tx_failed:
+            raise TransactionAborted(
+                "current transaction is aborted, commands ignored until "
+                "end of transaction block")
+        if state.in_tx:
+            return [self._run_one(state.tx_conn, s, kw)
+                    for s, kw in zip(statements, keywords)]
         if all(kw in READ_KEYWORDS for kw in keywords):
-            return self._execute_read(db_name, statements, keywords)
-        return self._execute_write(db_name, user, statements, keywords)
+            return self._execute_read(state.db_name, statements, keywords,
+                                      [None] * len(statements))
+        return self._execute_write(state.db_name, state.user, statements,
+                                   keywords, [None] * len(statements))
+
+    def execute_one(self, state: ConnectionState, sql: str,
+                    params: list | None = None) -> list[Result]:
+        """Execute a single statement (extended-protocol Execute).
+
+        sql is the translated statement (? placeholders); params are aligned
+        with the placeholders. Autocommit unless an explicit transaction is
+        open on the connection.
+        """
+        self._check_database(state.db_name)
+        keyword = first_keyword(sql)
+        words = lead_words(sql, 2)
+        return [self._dispatch(state, sql, keyword, words, params)]
+
+    def describe(self, state: ConnectionState, sql: str,
+                 params: list | None = None) -> tuple[list[str], list[tuple]] | None:
+        """Learn a read statement's result columns by executing it.
+
+        Returns (column names, sample rows for type inference), or None for
+        write-classified statements (the frontend answers NoData). Runs on
+        the transaction's working copy when a transaction is open, so
+        uncommitted writes are visible.
+        """
+        if first_keyword(sql) not in READ_KEYWORDS:
+            return None
+        if state.in_tx:
+            cur = state.tx_conn.execute(sql, params or ())
+            rows = cur.fetchmany(8)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            return cols, rows
+        reader = Reader(self.container, state.db_name, self.snapshot_dir)
+        conn = reader.connect()
+        try:
+            cur = conn.execute(sql, params or ())
+            rows = cur.fetchmany(8)
+            cols = [d[0] for d in cur.description] if cur.description else []
+            return cols, rows
+        finally:
+            conn.close()
+
+    def _check_database(self, db_name: str) -> None:
+        if not self.has_database(db_name):
+            raise UnknownDatabase(f'database "{db_name}" does not exist')
+
+    def _dispatch(self, state: ConnectionState, sql: str, keyword: str,
+                  words: list[str], params: list | None) -> Result:
+        """Execute one statement, handling transaction control."""
+        if keyword in TX_BEGIN:
+            self.begin_tx(state)
+            return Result(tag="BEGIN", keyword=keyword)
+        if keyword in TX_COMMIT:
+            return Result(tag=self.commit_tx(state), keyword=keyword)
+        if keyword == "ROLLBACK" and (len(words) < 2 or words[1] != "TO"):
+            return Result(tag=self.abort_tx(state), keyword=keyword)
+        if state.tx_failed:
+            raise TransactionAborted(
+                "current transaction is aborted, commands ignored until "
+                "end of transaction block")
+        if keyword in ("SAVEPOINT", "RELEASE") or (
+                keyword == "ROLLBACK" and len(words) >= 2 and words[1] == "TO"):
+            if not state.in_tx:
+                raise NoTransaction(
+                    "SAVEPOINT can only be used in transaction blocks")
+            return self._run_one(state.tx_conn, sql, keyword, params)
+        if state.in_tx:
+            return self._run_one(state.tx_conn, sql, keyword, params)
+        if keyword in READ_KEYWORDS:
+            return self._execute_read(state.db_name, [sql], [keyword],
+                                      [params])[0]
+        return self._execute_write(state.db_name, state.user, [sql],
+                                   [keyword], [params])[0]
 
     def _execute_read(self, db_name: str, statements: list[str],
-                      keywords: list[str]) -> list[Result]:
+                      keywords: list[str], params_list: list) -> list[Result]:
         reader = Reader(self.container, db_name, self.snapshot_dir)
         conn = reader.connect()
         try:
-            return [self._run_one(conn, s, kw)
-                    for s, kw in zip(statements, keywords)]
+            return [self._run_one(conn, s, kw, p)
+                    for s, kw, p in zip(statements, keywords, params_list)]
         finally:
             conn.close()
 
     def _execute_write(self, db_name: str, user: str, statements: list[str],
-                       keywords: list[str]) -> list[Result]:
+                       keywords: list[str], params_list: list) -> list[Result]:
         # consistency="strong": a committed write is visible to a fresh
         # poll before the commit returns, so the next connection sees it
         # (read-your-writes across connections).
@@ -214,17 +441,17 @@ class Backend:
                           consistency="strong") as session:
             conn = session.connect()
             try:
-                results = [self._run_one(conn, s, kw)
-                           for s, kw in zip(statements, keywords)]
+                results = [self._run_one(conn, s, kw, p)
+                           for s, kw, p in zip(statements, keywords, params_list)]
                 conn.commit()
             finally:
                 conn.close()
             session.commit()
             return results
 
-    def _run_one(self, conn: sqlite3.Connection, stmt: str,
-                 keyword: str) -> Result:
-        cur = conn.execute(stmt)
+    def _run_one(self, conn: sqlite3.Connection, stmt: str, keyword: str,
+                 params: list | None = None) -> Result:
+        cur = conn.execute(stmt, params if params is not None else ())
         rows = cur.fetchall() if cur.description else []
         columns = [d[0] for d in cur.description] if cur.description else []
         return Result(columns=columns, rows=rows,

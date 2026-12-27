@@ -1,21 +1,22 @@
-"""PostgreSQL wire protocol v3 frontend for blobsql (phase 1).
+"""PostgreSQL wire protocol v3 frontend for blobsql (phases 1-2).
 
 Implements: startup packet negotiation (SSL/GSS refused, protocol 3.0),
 trust / cleartext / MD5 password authentication, the simple query protocol
-(single- and multi-statement queries, one implicit transaction per Query
-message), text-format results with PostgreSQL type OIDs, and PostgreSQL
-error responses with SQLSTATE codes.
+and the extended query protocol (Parse/Bind/Describe/Execute/Sync - what
+psycopg3 uses by default) with $n parameters, explicit transactions
+(BEGIN/COMMIT/ROLLBACK, SAVEPOINT passthrough, failed-transaction state),
+text-format results with PostgreSQL type OIDs, and PostgreSQL error
+responses with SQLSTATE codes.
 
 Reads run on the blobsql read path (no lease, snapshot cache); writes run
 on the serverless write path, so durability is entirely the object store's
-and this process holds no authoritative state.
+and this process holds no authoritative state. An explicit transaction
+holds one write session (and its lease) for the whole BEGIN..COMMIT span -
+safe in the single-writer topology this frontend targets.
 
-Not yet implemented (later phases): the extended query protocol
-(Parse/Bind/Describe/Execute - psycopg3's default way of executing),
-explicit transactions (BEGIN/COMMIT), COPY, and pg_catalog /
-information_schema emulation. Statements using them receive a clear
-0A000 (feature_not_supported) error. psql works against this phase; 
-psycopg3 needs the extended protocol.
+Not yet implemented (later phases): COPY FROM STDIN, pg_catalog /
+information_schema emulation, SCRAM-SHA-256 auth, binary result formats,
+RETURNING, schema-qualified names.
 
 Type mapping (SQLite value -> PostgreSQL OID, text format):
 int -> int8 (20), float -> float8 (701), str -> text (25),
@@ -29,12 +30,15 @@ from __future__ import annotations
 import hashlib
 import hmac
 import os
+import re
 import socket
 import sqlite3
 import struct
 
 from ..engine import LeaseError, WriteConflict
-from . import Backend, Result, UnknownDatabase, UnsupportedStatement
+from . import (Backend, ConnectionState, Result, ServeError,
+               UnknownDatabase, UnsupportedStatement, first_keyword,
+               parse_copy_from_stdin)
 
 PROTO_V3 = 196608  # 3.0 << 16
 SSL_REQUEST = 80877103
@@ -45,10 +49,40 @@ CANCEL_REQUEST = 80877102
 OID_BOOL = 16
 OID_BYTEA = 17
 OID_INT8 = 20
+OID_INT2 = 21
+OID_INT4 = 23
 OID_TEXT = 25
+OID_FLOAT4 = 700
 OID_FLOAT8 = 701
+OID_VARCHAR = 1043
+OID_DATE = 1082
+OID_TIMESTAMP = 1114
+OID_TIMESTAMPTZ = 1184
+OID_NUMERIC = 1700
+OID_UUID = 2950
+OID_JSONB = 3802
 
-_TYPLEN = {OID_BOOL: 1, OID_BYTEA: -1, OID_INT8: 8, OID_TEXT: -1, OID_FLOAT8: 8}
+_TYPLEN = {OID_BOOL: 1, OID_BYTEA: -1, OID_INT2: 2, OID_INT4: 4, OID_INT8: 8,
+           OID_TEXT: -1, OID_FLOAT4: 4, OID_FLOAT8: 8, OID_VARCHAR: -1,
+           OID_NUMERIC: -1, OID_DATE: 4, OID_TIMESTAMP: 8, OID_TIMESTAMPTZ: 8,
+           OID_UUID: 16, OID_JSONB: -1}
+
+_INT_OIDS = {OID_INT2, OID_INT4, OID_INT8}
+_FLOAT_OIDS = {OID_FLOAT4, OID_FLOAT8, OID_NUMERIC}
+_STRING_OIDS = {OID_TEXT, OID_VARCHAR, OID_UUID, OID_JSONB, OID_DATE,
+                OID_TIMESTAMP, OID_TIMESTAMPTZ}
+
+
+class ProtocolViolation(ServeError):
+    sqlstate = "08004"
+
+
+class InvalidStatementName(ServeError):
+    sqlstate = "26000"
+
+
+class InvalidCursorName(ServeError):
+    sqlstate = "34000"
 
 
 class _Fail(Exception):
@@ -57,10 +91,8 @@ class _Fail(Exception):
 
 def _pg_error(exc: Exception) -> tuple[str, str]:
     """Map an exception to (SQLSTATE, message)."""
-    if isinstance(exc, UnknownDatabase):
-        return "3D000", f'database "{exc}" does not exist'
-    if isinstance(exc, UnsupportedStatement):
-        return "0A000", str(exc)
+    if isinstance(exc, ServeError):
+        return exc.sqlstate, str(exc)
     if isinstance(exc, WriteConflict):
         return "40001", f"serialization failure: {exc}"
     if isinstance(exc, LeaseError):
@@ -91,25 +123,150 @@ def _pg_error(exc: Exception) -> tuple[str, str]:
     return "XX000", f"{type(exc).__name__}: {exc}"
 
 
+def translate_params(sql: str) -> tuple[str, list[int], bool]:
+    """Replace $n placeholders (outside quotes/comments) with ?.
+
+    Returns (translated sql, slots, has_returning) where slots[i] is the
+    0-based parameter index feeding the i-th ? placeholder, and
+    has_returning flags a RETURNING keyword outside quotes (unsupported).
+    """
+    out: list[str] = []
+    slots: list[int] = []
+    has_returning = False
+    word = ""
+    i = 0
+    n = len(sql)
+    state: str | None = None
+
+    def flush_word() -> None:
+        nonlocal word, has_returning
+        if word and word.upper() == "RETURNING":
+            has_returning = True
+        word = ""
+
+    while i < n:
+        ch = sql[i]
+        if state is None:
+            if ch in "'\"":
+                flush_word()
+                state = ch
+                out.append(ch)
+                i += 1
+            elif ch == "-" and sql[i + 1:i + 2] == "-":
+                flush_word()
+                state = "--"
+                out.append(ch)
+                i += 1
+            elif ch == "/" and sql[i + 1:i + 2] == "*":
+                flush_word()
+                state = "/*"
+                out.append(ch)
+                i += 1
+            elif ch == "$":
+                flush_word()
+                j = i + 1
+                num = ""
+                while j < n and sql[j].isdigit():
+                    num += sql[j]
+                    j += 1
+                if num:
+                    out.append("?")
+                    slots.append(int(num) - 1)
+                    i = j
+                    continue
+                out.append(ch)
+                i += 1
+            elif ch.isalpha() or ch == "_":
+                word += ch
+                out.append(ch)
+                i += 1
+            else:
+                flush_word()
+                out.append(ch)
+                i += 1
+        elif state in ("'", '"'):
+            out.append(ch)
+            if ch == state:
+                if sql[i + 1:i + 2] == state:  # escaped quote '' or ""
+                    out.append(state)
+                    i += 2
+                    continue
+                state = None
+            i += 1
+        elif state == "--":
+            out.append(ch)
+            if ch == "\n":
+                state = None
+            i += 1
+        else:  # /* ... */
+            out.append(ch)
+            if ch == "*" and sql[i + 1:i + 2] == "/":
+                out.append("/")
+                i += 2
+                state = None
+                continue
+            i += 1
+    flush_word()
+    return "".join(out), slots, has_returning
+
+
+def decode_param(raw: bytes | None, fmt: int, oid: int):
+    """Decode one Bind parameter value (text or binary format) to Python."""
+    if raw is None:
+        return None
+    if fmt == 0:  # text
+        s = raw.decode("utf-8", "replace")
+        if oid in _INT_OIDS:
+            return int(s)
+        if oid in _FLOAT_OIDS:
+            return float(s)
+        if oid == OID_BOOL:
+            return s.lower() in ("t", "true", "1", "on")
+        if oid == OID_BYTEA:
+            if s.startswith("\\x"):
+                return bytes.fromhex(s[2:])
+            return s.encode("latin-1")
+        return s
+    # binary
+    if oid == OID_BOOL:
+        return raw[0] != 0
+    if oid == OID_INT2:
+        return struct.unpack("!h", raw)[0]
+    if oid == OID_INT4:
+        return struct.unpack("!i", raw)[0]
+    if oid == OID_INT8:
+        return struct.unpack("!q", raw)[0]
+    if oid == OID_FLOAT4:
+        return struct.unpack("!f", raw)[0]
+    if oid == OID_FLOAT8:
+        return struct.unpack("!d", raw)[0]
+    if oid == OID_BYTEA:
+        return bytes(raw)
+    if oid in _STRING_OIDS or oid == 0:
+        return raw.decode("utf-8", "replace")
+    raise UnsupportedStatement(
+        f"binary parameter format for type OID {oid} is not supported yet")
+
+
 def _encode_value(value, oid: int) -> bytes:
     """Encode a Python value in PostgreSQL text format for the given OID."""
     if oid == OID_BYTEA and isinstance(value, (bytes, bytearray, memoryview)):
         return b"\\x" + bytes(value).hex().encode()
     if oid == OID_FLOAT8:
         return repr(float(value)).encode()
-    if oid == OID_INT8:
+    if oid in _INT_OIDS:
         return str(int(value)).encode()
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     return str(value).encode("utf-8")
 
 
-def _infer_oids(res: Result) -> list[int]:
+def _infer_oids(columns: list[str], rows: list[tuple]) -> list[int]:
     """Infer a PostgreSQL type OID per column from the first non-NULL value."""
     oids: list[int] = []
-    for i in range(len(res.columns)):
+    for i in range(len(columns)):
         oid = OID_TEXT
-        for row in res.rows:
+        for row in rows:
             value = row[i] if i < len(row) else None
             if value is None:
                 continue
@@ -127,7 +284,7 @@ def _infer_oids(res: Result) -> list[int]:
 
 
 class PGHandler:
-    """PostgreSQL wire protocol v3 connection handler (simple protocol).
+    """PostgreSQL wire protocol v3 connection handler.
 
     Instantiated per connection as ``PGHandler(sock, backend)``; ``run()``
     serves until the client terminates or the connection drops.
@@ -138,6 +295,9 @@ class PGHandler:
         self.backend = backend
         self.user = ""
         self.database = ""
+        self.state: ConnectionState | None = None
+        self.prepared: dict[str, dict] = {}
+        self.portals: dict[str, dict] = {}
 
     # -- framing ---------------------------------------------------------------
 
@@ -173,7 +333,8 @@ class PGHandler:
         payload += b"\x00"
         self._send(b"E", payload)
 
-    def _ready(self, status: bytes = b"I") -> None:
+    def _ready(self) -> None:
+        status = self.state.status() if self.state is not None else b"I"
         self._send(b"Z", status)
 
     # -- lifecycle ---------------------------------------------------------------
@@ -184,12 +345,16 @@ class PGHandler:
             if params is None:
                 return  # cancel request
             self._authenticate(params)
+            self.state = ConnectionState(self.backend, self.database, self.user)
             self._send_startup_params()
             self._message_loop()
         except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
             return  # client went away
         except _Fail:
             return  # error response already sent
+        finally:
+            if self.state is not None:
+                self.state.close()  # connection drop rolls back open transactions
 
     def _startup(self) -> dict[str, str] | None:
         """Read startup packets; returns the parameters, or None to close."""
@@ -286,66 +451,238 @@ class PGHandler:
     # -- message loop ------------------------------------------------------------
 
     def _message_loop(self) -> None:
+        skip_until_sync = False
         while True:
             mtype, payload = self._read_message()
             if mtype == b"X":  # Terminate
                 return
-            if mtype == b"Q":  # Query (simple protocol)
-                self._simple_query(payload.rstrip(b"\x00").decode("utf-8", "replace"))
-            elif mtype == b"p":
-                self._error("08004", "unexpected password message")
-                self._ready()
-            else:
-                # Parse/Bind/Describe/Execute/Sync/COPY... - extended protocol
-                self._error("0A000",
-                            "extended query protocol is not supported yet "
-                            "(blobsql serve phase 1 serves the simple query "
-                            "protocol; use psql or a simple-protocol client)")
-                while True:  # discard until Sync, then ReadyForQuery
-                    t, _ = self._read_message()
-                    if t == b"S":
-                        break
-                    if t == b"X":
-                        return
-                self._ready()
+            if skip_until_sync:
+                if mtype == b"S":  # Sync
+                    skip_until_sync = False
+                    self._ready()
+                continue
+            try:
+                if mtype == b"Q":  # Query (simple protocol)
+                    self._simple_query(
+                        payload.rstrip(b"\x00").decode("utf-8", "replace"))
+                elif mtype == b"P":
+                    self._msg_parse(payload)
+                elif mtype == b"B":
+                    self._msg_bind(payload)
+                elif mtype == b"D":
+                    self._msg_describe(payload)
+                elif mtype == b"E":
+                    self._msg_execute(payload)
+                elif mtype == b"S":  # Sync
+                    self._ready()
+                elif mtype == b"H":  # Flush (we always send immediately)
+                    pass
+                elif mtype == b"C":
+                    self._msg_close(payload)
+                elif mtype == b"p":
+                    raise ProtocolViolation("unexpected password message")
+                else:
+                    raise UnsupportedStatement(
+                        f"unsupported frontend message type {mtype!r}")
+            except Exception as exc:
+                code, message = _pg_error(exc)
+                self._error(code, message)
+                if self.state is not None and self.state.in_tx:
+                    self.state.tx_failed = True
+                if mtype == b"Q":
+                    self._ready()
+                else:
+                    skip_until_sync = True
+
+    # -- simple query protocol ----------------------------------------------------
 
     def _simple_query(self, sql: str) -> None:
         if not sql.strip():
             self._send(b"I")  # EmptyQueryResponse
             self._ready()
             return
-        try:
-            results = self.backend.execute(self.database, self.user, sql)
-        except Exception as exc:
-            code, message = _pg_error(exc)
-            self._error(code, message)
-            self._ready()
-            return
+        if parse_copy_from_stdin(sql) is not None:
+            raise UnsupportedStatement(
+                "COPY FROM STDIN is not supported yet (phase 2b)")
+        results = self.backend.execute_batch(self.state, sql)
         if not results:
             self._send(b"I")  # EmptyQueryResponse
-            self._ready()
-            return
-        for res in results:
-            self._send_result(res)
+        else:
+            for res in results:
+                self._send_result(res)
         self._ready()
 
     def _send_result(self, res: Result) -> None:
+        """Simple protocol: RowDescription + DataRows + CommandComplete."""
         if res.columns:
-            oids = _infer_oids(res)
-            payload = struct.pack("!h", len(res.columns))
-            for name, oid in zip(res.columns, oids):
-                payload += name.encode("utf-8") + b"\x00"
-                payload += struct.pack("!IhIhih", 0, 0, oid,
-                                       _TYPLEN.get(oid, -1), -1, 0)
-            self._send(b"T", payload)
-            for row in res.rows:
-                payload = struct.pack("!h", len(row))
-                for i, value in enumerate(row):
-                    if value is None:
-                        payload += struct.pack("!i", -1)
-                    else:
-                        oid = oids[i] if i < len(oids) else OID_TEXT
-                        data = _encode_value(value, oid)
-                        payload += struct.pack("!i", len(data)) + data
-                self._send(b"D", payload)
+            oids = _infer_oids(res.columns, res.rows)
+            self._send_row_description(res.columns, oids)
+            self._send_data_rows(res.rows, oids)
         self._send_str(b"C", res.tag)
+
+    # -- extended query protocol --------------------------------------------------
+
+    def _msg_parse(self, payload: bytes) -> None:
+        name_b, rest = payload.split(b"\x00", 1)
+        query_b, rest = rest.split(b"\x00", 1)
+        (nparams,) = struct.unpack("!h", rest[:2])
+        oids = [struct.unpack("!I", rest[2 + 4 * i:6 + 4 * i])[0]
+                for i in range(max(nparams, 0))]
+        name = name_b.decode()
+        sql = query_b.decode("utf-8", "replace")
+        translated, slots, has_returning = translate_params(sql)
+        if has_returning:
+            raise UnsupportedStatement("RETURNING is not supported yet")
+        n_slots = (max(slots) + 1) if slots else 0
+        param_oids = list(oids[:n_slots])
+        param_oids += [0] * (n_slots - len(param_oids))
+        self.prepared[name] = {"sql": translated, "orig": sql,
+                               "slots": slots, "param_oids": param_oids}
+        self._send(b"1")  # ParseComplete
+
+    def _msg_bind(self, payload: bytes) -> None:
+        off = 0
+
+        def read_cstr() -> str:
+            nonlocal off
+            end = payload.index(b"\x00", off)
+            s = payload[off:end].decode("utf-8", "replace")
+            off = end + 1
+            return s
+
+        def read_i16() -> int:
+            nonlocal off
+            v = struct.unpack("!h", payload[off:off + 2])[0]
+            off += 2
+            return v
+
+        def read_i32() -> int:
+            nonlocal off
+            v = struct.unpack("!i", payload[off:off + 4])[0]
+            off += 4
+            return v
+
+        portal_name = read_cstr()
+        stmt_name = read_cstr()
+        stmt = self.prepared.get(stmt_name)
+        if stmt is None:
+            raise InvalidStatementName(
+                f'prepared statement "{stmt_name}" does not exist')
+        fmts = [read_i16() for _ in range(max(read_i16(), 0))]
+
+        def fmt_for(i: int) -> int:
+            if len(fmts) == 1:
+                return fmts[0]
+            return fmts[i] if i < len(fmts) else 0
+
+        values: list[bytes | None] = []
+        for _ in range(max(read_i16(), 0)):
+            ln = read_i32()
+            if ln == -1:
+                values.append(None)
+            else:
+                values.append(payload[off:off + ln])
+                off += ln
+        result_fmts = [read_i16() for _ in range(max(read_i16(), 0))]
+        if any(f != 0 for f in result_fmts):
+            raise UnsupportedStatement(
+                "binary result formats are not supported yet")
+        param_oids = stmt["param_oids"]
+        decoded = []
+        for i, raw in enumerate(values):
+            oid = param_oids[i] if i < len(param_oids) else 0
+            decoded.append(decode_param(raw, fmt_for(i), oid))
+        self.portals[portal_name] = {"stmt": stmt_name, "params": decoded}
+        self._send(b"2")  # BindComplete
+
+    def _msg_describe(self, payload: bytes) -> None:
+        kind = payload[:1]
+        name = payload[1:].rstrip(b"\x00").decode("utf-8", "replace")
+        if kind == b"S":  # statement
+            stmt = self.prepared.get(name)
+            if stmt is None:
+                raise InvalidStatementName(
+                    f'prepared statement "{name}" does not exist')
+            n = max(len(stmt["param_oids"]),
+                    (max(stmt["slots"]) + 1) if stmt["slots"] else 0)
+            oids = [(o or OID_TEXT) for o in stmt["param_oids"]]
+            oids += [OID_TEXT] * (n - len(oids))
+            self._send(b"t", struct.pack("!h", len(oids)) + b"".join(
+                struct.pack("!I", o) for o in oids))  # ParameterDescription
+            self._send_description(stmt, [None] * n)
+        else:  # portal
+            portal = self.portals.get(name)
+            if portal is None:
+                raise InvalidCursorName(f'portal "{name}" does not exist')
+            stmt = self.prepared[portal["stmt"]]
+            params = [portal["params"][s] for s in stmt["slots"]]
+            self._send_description(stmt, params)
+
+    def _send_description(self, stmt: dict, params: list) -> None:
+        """RowDescription (or NoData) for a Describe, by executing reads."""
+        sql = stmt["sql"]
+        if first_keyword(sql) not in ("SELECT", "WITH", "EXPLAIN", "VALUES"):
+            self._send(b"n")  # NoData
+            return
+        try:
+            described = self.backend.describe(self.state, sql, params)
+        except Exception:
+            self._send(b"n")
+            return
+        if not described:
+            self._send(b"n")
+            return
+        cols, sample_rows = described
+        if not cols:
+            self._send(b"n")
+            return
+        oids = _infer_oids(cols, sample_rows)
+        self._send_row_description(cols, oids)
+
+    def _msg_execute(self, payload: bytes) -> None:
+        portal_name = payload.split(b"\x00", 1)[0].decode("utf-8", "replace")
+        portal = self.portals.get(portal_name)
+        if portal is None:
+            raise InvalidCursorName(f'portal "{portal_name}" does not exist')
+        stmt = self.prepared[portal["stmt"]]
+        if parse_copy_from_stdin(stmt["orig"]) is not None:
+            raise UnsupportedStatement(
+                "COPY FROM STDIN is not supported yet (phase 2b)")
+        params = [portal["params"][s] for s in stmt["slots"]]
+        results = self.backend.execute_one(self.state, stmt["sql"], params)
+        for res in results:
+            if res.columns:
+                oids = _infer_oids(res.columns, res.rows)
+                self._send_data_rows(res.rows, oids)
+            self._send_str(b"C", res.tag)
+
+    def _msg_close(self, payload: bytes) -> None:
+        kind = payload[:1]
+        name = payload[1:].rstrip(b"\x00").decode("utf-8", "replace")
+        if kind == b"S":
+            self.prepared.pop(name, None)
+        else:
+            self.portals.pop(name, None)
+        self._send(b"3")  # CloseComplete
+
+    # -- result encoding -----------------------------------------------------------
+
+    def _send_row_description(self, cols: list[str], oids: list[int]) -> None:
+        payload = struct.pack("!h", len(cols))
+        for name, oid in zip(cols, oids):
+            payload += name.encode("utf-8") + b"\x00"
+            payload += struct.pack("!IhIhih", 0, 0, oid,
+                                   _TYPLEN.get(oid, -1), -1, 0)
+        self._send(b"T", payload)
+
+    def _send_data_rows(self, rows: list[tuple], oids: list[int]) -> None:
+        for row in rows:
+            payload = struct.pack("!h", len(row))
+            for i, value in enumerate(row):
+                if value is None:
+                    payload += struct.pack("!i", -1)
+                else:
+                    oid = oids[i] if i < len(oids) else OID_TEXT
+                    data = _encode_value(value, oid)
+                    payload += struct.pack("!i", len(data)) + data
+            self._send(b"D", payload)
