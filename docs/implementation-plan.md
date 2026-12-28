@@ -28,13 +28,21 @@ is lifted.
    currently lease all domains; the engine supports restricting a session
    to the tables it touches (`WriteSession(tables=...)`). Inferring the
    touched tables from arbitrary client SQL is the open design question.
-3. **fs:// emulator remaining differences** (lower risk): per-instance
+3. **Synchronous confirmation mode for WAL (full sync).** Closes the
+   residual window left by the N3 guard: a writer whose pair-check
+   passes can still be tombstoned later by a cross-process applier. The
+   design makes the manifest CAS the linearization point — the writer
+   confirms its entry into a new `wal_confirmed` ring before returning
+   success, and the applier and readers fold only confirmed entries.
+   Cost: one extra conditional manifest write per commit (batchable via
+   group confirmation). Full design: [wal-sync-mode.md](wal-sync-mode.md).
+4. **fs:// emulator remaining differences** (lower risk): per-instance
    version-id counters can collide across two instances on one root;
    `list()` etag/version_id pairing. See
    [fs-backend-concurrency.md](fs-backend-concurrency.md).
-4. **Lease-wait tuning as serve options** — done (`--lease-wait`,
+5. **Lease-wait tuning as serve options** — done (`--lease-wait`,
    `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
-5. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
+6. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
    dialect-agnostic serve core.
 
 ## Building hosted, branchable database offerings

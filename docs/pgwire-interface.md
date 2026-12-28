@@ -123,7 +123,8 @@ serialize them); a cross-process applier does not share the container
 lock, so a narrow residual window remains — a writer whose pair-check
 passes can still be tombstoned later in a rare triple-coincidence case
 (the asynchronous protocol cannot fully close this without synchronous
-confirmation; the safe direction is preferred); every committed write
+confirmation; the safe direction is preferred — the design for full
+closure is [wal-sync-mode.md](wal-sync-mode.md)); every committed write
 appends one chain entry, so run `blobsql compact` periodically like any
 delta-mode usage.
 
