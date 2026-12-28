@@ -36,13 +36,22 @@ is lifted.
    success, and the applier and readers fold only confirmed entries.
    Cost: one extra conditional manifest write per commit (batchable via
    group confirmation). Full design: [wal-sync-mode.md](wal-sync-mode.md).
-4. **fs:// emulator remaining differences** (lower risk): per-instance
+4. **Windowed WAL audit after folding.** A post-fold verification pass
+   over the ring window (newest 1024 applied/skipped pairs + pending
+   tail): checks unaccounted processed entries, GC survivors, and
+   tombstone rate; with store versioning enabled, also detects
+   retract-after-fold and dropped-and-deleted entries (recoverable from
+   retained blob versions). Much of the live-blob repair already exists
+   as `apply_wal`'s stranded-entry pass and eager GC — the audit
+   formalizes them as checked invariants. Full design:
+   [wal-audit.md](wal-audit.md).
+5. **fs:// emulator remaining differences** (lower risk): per-instance
    version-id counters can collide across two instances on one root;
    `list()` etag/version_id pairing. See
    [fs-backend-concurrency.md](fs-backend-concurrency.md).
-5. **Lease-wait tuning as serve options** — done (`--lease-wait`,
+6. **Lease-wait tuning as serve options** — done (`--lease-wait`,
    `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
-6. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
+7. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
    dialect-agnostic serve core.
 
 ## Building hosted, branchable database offerings
