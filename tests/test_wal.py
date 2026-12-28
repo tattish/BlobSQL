@@ -872,3 +872,129 @@ def test_writer_classification_applied_ring(fs_container):
                                  blocks=[b"\x77" * 32], domains=["default"],
                                  snap_pairs=set(), snap_cutoff=100)
     assert seq == 101
+
+
+# -- Full-sync mode (consistency="folded": success only after fold) ---------
+# The append-to-check protocol acks at append time, but the guard re-validates
+# at fold time, so an acknowledged entry can still be tombstoned later
+# (silent loss). Folded mode makes the writer wait for its own fold: success
+# implies folded implies permanent; a tombstone becomes a visible, retryable
+# WalSnapshotStale instead of silence.
+
+
+def test_folded_requires_wal(fs_container):
+    with pytest.raises(ValueError):
+        WriteSession(fs_container, "app.db", consistency="folded")
+
+
+def test_folded_commit_success_after_self_apply(fs_container, tmp_path):
+    """Folded commit returns only once its pair is in the applied ring; the
+    row is visible to a fresh reader with no separate apply call."""
+    c = fs_container
+    _base_db(c)
+    with WriteSession(c, "app.db", wal=True, delta=True,
+                      consistency="folded", writer_id="wSync") as s:
+        conn = s.connect()
+        conn.execute("INSERT INTO t1 VALUES (1)")
+        conn.commit()
+        conn.close()
+        s.commit()
+        seq = s.wal_seq
+    m = c._fetch_manifest()
+    assert (seq, "wSync") in m.wal_applied_set()
+    assert (seq, "wSync") not in m.wal_skipped_set()
+    assert c.wal_pending("app.db") == []
+    count, total = _read_count(c, "app.db", tmp_path / "snaps")
+    assert (count, total) == (1, 1)
+
+
+def test_folded_waiter_sees_tombstone(fs_container):
+    """Guard rejects our base at fold time: the folded waiter gets
+    WalSnapshotStale (visible, retryable), never silent success."""
+    c = fs_container
+    _base_db(c)
+    m = c._fetch_manifest()
+    tip = m.tip("app.db")
+    # drifted base_version + a bogus base pair: the guard fails at fold
+    seq = c.wal_append("app.db", tip.version + 5, 1, full=True,
+                       blocks=[b"\x61" * 32], writer="wBad",
+                       base_cutoff=m.wal_seq,
+                       base_pending=[[10 ** 6, "wGhost"]])
+    s = WriteSession(c, "app.db", wal=True, delta=True, consistency="folded")
+    with pytest.raises(WalSnapshotStale):
+        s._await_wal_fold(seq, "wBad", timeout=10.0)
+    m = c._fetch_manifest()
+    assert (seq, "wBad") in m.wal_skipped_set()
+    assert (seq, "wBad") not in m.wal_applied_set()
+
+
+def test_folded_timeout_without_applier(fs_container):
+    """No applier can run (lease held by another owner): the wait times out,
+    retracts the still-pending entry, and fails with WriteConflict."""
+    c = fs_container
+    _base_db(c)
+    m = c._fetch_manifest()
+    tip = m.tip("app.db")
+    seq = c.wal_append("app.db", tip.version, 1, full=True,
+                       blocks=[b"\x62" * 32], writer="wSlow",
+                       base_cutoff=m.wal_seq, base_pending=[])
+    lease = c.acquire_lease("app.db", owner="blocker", ttl=60.0,
+                            domains=list(c.stores))
+    try:
+        s = WriteSession(c, "app.db", wal=True, delta=True,
+                         consistency="folded")
+        with pytest.raises(WriteConflict):
+            s._await_wal_fold(seq, "wSlow", timeout=0.3)
+    finally:
+        c.release_lease("app.db", lease)
+    # the still-pending entry was retracted on timeout
+    assert c.wal_pending("app.db") == []
+    m = c._fetch_manifest()
+    assert (seq, "wSlow") not in m.wal_applied_set()
+
+
+def _wal_insert_folded_with_retry(container, db_name, value, max_retries=200):
+    """Insert one row via a folded-mode WAL session, retrying staleness."""
+    for _ in range(max_retries):
+        try:
+            with WriteSession(container, db_name, wal=True, delta=True,
+                              consistency="folded") as s:
+                conn = s.connect()
+                conn.execute("INSERT INTO t1 VALUES (?)", (value,))
+                conn.commit()
+                conn.close()
+                s.commit()
+            return s.wal_seq
+        except WalSnapshotStale:
+            continue
+        except sqlite3.IntegrityError:
+            return None  # row already present from a prior successful retry
+    raise RuntimeError(f"could not insert {value} after {max_retries} retries")
+
+
+def test_folded_concurrent_writers_no_lost_updates(fs_container, tmp_path):
+    """8 concurrent folded-mode writers; every commit returns only after its
+    own fold, and all rows must be present in the committed state."""
+    c = fs_container
+    _base_db(c)
+    N = 8
+    errors = []
+
+    def worker(i):
+        try:
+            _wal_insert_folded_with_retry(c, "app.db", i)
+        except Exception as e:  # surfaced in the assert below
+            errors.append(e)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(N)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors
+    # every write is already folded - no apply call needed
+    assert c.wal_pending("app.db") == []
+    count, total = _read_count(c, "app.db", tmp_path / "snaps",
+                               wal_tail=False)
+    assert count == N, f"expected {N} rows, got {count}"
+    assert total == sum(range(N))

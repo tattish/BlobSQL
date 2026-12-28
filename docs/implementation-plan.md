@@ -4,10 +4,13 @@ The ordered backlog, written as the plan for the next implementation
 phases. Current state: the PostgreSQL wire interface (pgwire) is shipped
 and documented ([pgwire-interface.md](pgwire-interface.md)), including
 WAL-mode writes through the wire (`serve --wal`) with a background
-applier and an applier-side consistency guard on folding; CI is green on
-Python 3.13 with the full suite (no deselected tests); the fs://
-emulator's pointer tearing is fixed and the multi-writer WAL quarantine
-is lifted.
+applier, an applier-side consistency guard on folding, and an opt-in
+full-sync mode (`serve --wal-sync`) that acks only after fold; CI is
+green on Python 3.13 with the full suite (no deselected tests); the
+fs:// emulator's pointer tearing is fixed and the multi-writer WAL
+quarantine is lifted. Known reproduced issue in async WAL mode:
+ring-aging false tombstones on tails larger than the ring bound
+(backlog item 3).
 
 ## Backlog (unordered, future phases)
 
@@ -28,14 +31,17 @@ is lifted.
    currently lease all domains; the engine supports restricting a session
    to the tables it touches (`WriteSession(tables=...)`). Inferring the
    touched tables from arbitrary client SQL is the open design question.
-3. **Synchronous confirmation mode for WAL (full sync).** Closes the
-   residual window left by the N3 guard: a writer whose pair-check
-   passes can still be tombstoned later by a cross-process applier. The
-   design makes the manifest CAS the linearization point — the writer
-   confirms its entry into a new `wal_confirmed` ring before returning
-   success, and the applier and readers fold only confirmed entries.
-   Cost: one extra conditional manifest write per commit (batchable via
-   group confirmation). Full design: [wal-sync-mode.md](wal-sync-mode.md).
+3. **Async-mode ring-aging guard fix (reproduced silent loss).** The
+   consistency guard's `folded_pairs` only remembers the newest 1024
+   folds (the bounded rings), so a writer whose pending tail exceeds
+   roughly the ring bound gets its newest entries false-tombstoned at
+   fold time — after its append-time ack returned success (reproduced
+   with a single writer: 2100-entry tail, 100 silent losses). Full-sync
+   mode (completed below) converts this to visible errors for its
+   waiters, but async mode keeps the risk. Fix direction: disposition
+   history beyond the ring bound (e.g. an unbounded/compact all-time
+   tombstone set, so "folded" = `seq <= wal_seq AND never tombstoned`).
+   Repro script: `repro_ring_aging.py` (kept in WSL `~/blobsql-ci`).
 4. **Windowed WAL audit after folding.** A post-fold verification pass
    over the ring window (newest 1024 applied/skipped pairs + pending
    tail): checks unaccounted processed entries, GC survivors, and
@@ -43,15 +49,21 @@ is lifted.
    retract-after-fold and dropped-and-deleted entries (recoverable from
    retained blob versions). Much of the live-blob repair already exists
    as `apply_wal`'s stranded-entry pass and eager GC — the audit
-   formalizes them as checked invariants. Full design:
-   [wal-audit.md](wal-audit.md).
+   formalizes them as checked invariants. Note: the audit cannot see
+   ring-aging tombstones (they sit properly in `wal_skipped`). Full
+   design: [wal-audit.md](wal-audit.md).
 5. **fs:// emulator remaining differences** (lower risk): per-instance
    version-id counters can collide across two instances on one root;
-   `list()` etag/version_id pairing. See
+   `list()` etag/version_id pairing; `list()` reads+md5-hashes every
+   file per call (O(n²) WAL append scans on the emulator). See
    [fs-backend-concurrency.md](fs-backend-concurrency.md).
-6. **Lease-wait tuning as serve options** — done (`--lease-wait`,
+6. **Deep-chain recursion limit.** Manifest chains deeper than ~1000
+   entries hit Python's recursion limit in `resolve_blocks` during
+   compose (found while reproducing the ring-aging scenario). Fix:
+   iterative resolution or an explicit depth guard.
+7. **Lease-wait tuning as serve options** — done (`--lease-wait`,
    `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
-7. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
+8. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
    dialect-agnostic serve core.
 
 ## Building hosted, branchable database offerings
@@ -66,6 +78,17 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
+- **Full-sync WAL mode (wait-for-fold).** `serve --wal-sync` /
+  `WriteSession(consistency="folded")`: a write returns success only
+  after its own entry is folded into the manifest (pair in the applied
+  ring), via self-apply + poll with tombstone/timeout classification.
+  Success ⇒ folded ⇒ permanent, closing the append-to-fold silent-loss
+  window (both the multi-writer residual and the reproduced ring-aging
+  loss become visible, retryable errors). The originally designed
+  confirm-CAS variant (`wal_confirmed` ring) was analyzed and rejected:
+  confirmation precedes the fold, so the guard can still tombstone a
+  confirmed entry after the ack. Design + verdict:
+  [wal-sync-mode.md](wal-sync-mode.md).
 - **Phase N3 — consistency-based WAL folding guard (backlog item 3).**
   WAL entries now carry their base description (`base_cutoff` = manifest
   wal_seq at snapshot, `base_pending` = pending [seq, writer] pairs at

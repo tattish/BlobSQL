@@ -177,6 +177,17 @@ pending entries into the manifest in batches with one CAS commit.
   session runs one apply tick on exit.
 * Read-your-writes (`consistency="strong"`) reads the WAL entry back from
   storage and verifies it.
+* The applier's consistency guard validates each entry's base description
+  (`base_cutoff` / `base_pending`, captured at snapshot) before folding; a
+  rejected entry is tombstoned into a bounded `wal_skipped` ring instead of
+  being folded, and its writer gets a retryable staleness error.
+* Full-sync mode (`consistency="folded"`, `serve --wal-sync`): a write
+  returns success only after its own entry is **folded** into the manifest
+  (pair in the applied ring) — success implies permanent, closing the
+  append-to-fold silent-loss window; guard rejections surface as visible,
+  retryable errors. Costs one fold pass of latency per commit. Async mode
+  keeps a known risk on pending tails larger than the ring bound (see
+  `docs/implementation-plan.md`, backlog).
 * Phase 1 and Phase 2 interop freely: WAL writes build on Phase 1 commits
   and vice versa.
 * Any number of concurrent readers. Readers poll the manifest (cheap GET,

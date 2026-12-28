@@ -254,3 +254,43 @@ def test_wal_concurrent_writers_no_lost_updates(tmp_path):
     finally:
         applier.stop()
         server.stop()
+
+
+# -- Full-sync mode (serve --wal-sync) ----------------------------------------
+
+
+def test_wal_sync_backend_wiring(tmp_path):
+    """wal_sync maps wire write sessions to consistency="folded" and
+    requires WAL mode."""
+    c = _seed_container(tmp_path)
+    backend = Backend(c, str(tmp_path / "snaps"), auth="trust",
+                      wal=True, wal_sync=True)
+    assert backend._write_consistency == "folded"
+    with pytest.raises(ValueError):
+        Backend(c, str(tmp_path / "snaps"), auth="trust",
+                wal=False, wal_sync=True)
+
+
+def test_wal_sync_autocommit_write_folded_before_ack(tmp_path):
+    """In full-sync mode an autocommit write returns only after its entry
+    is folded: no pending entry remains when the client gets its ack, and
+    the committed state (no tail folding) already has the row."""
+    c = _seed_container(tmp_path)
+    backend = Backend(c, str(tmp_path / "snaps"), auth="trust",
+                      wal=True, wal_sync=True)
+    server = Server(backend, PGHandler, "127.0.0.1", 0)
+    port = server.start()
+    try:
+        client = PGClient(port)
+        try:
+            _c, _r, tag = client.query(
+                "INSERT INTO items (id, name) VALUES (100, 'sync')")
+            assert tag == "INSERT 0 1"
+            # acked => folded: nothing pending, committed state has the row
+            assert c.wal_pending("testdb") == []
+            assert _committed_count(c, "testdb", tmp_path / "gt") == 3
+            assert _count(client) == 3
+        finally:
+            client.close()
+    finally:
+        server.stop()

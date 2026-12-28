@@ -240,6 +240,17 @@ def main(argv=None) -> int:
                    help="with --wal: internal retries of an autocommit "
                         "write that keeps losing the snapshot race against "
                         "concurrent writers (then the client gets 40001)")
+    s.add_argument("--wal-sync", action="store_true",
+                   help="with --wal: full-sync mode - a write returns "
+                        "success only after its WAL entry is folded into "
+                        "the manifest (applied ring), closing the "
+                        "append-to-fold silent-loss window; costs one "
+                        "fold pass of latency per commit. Do not mix sync "
+                        "and async WAL writers on the same database")
+    s.add_argument("--wal-sync-timeout", type=float, default=30.0,
+                   metavar="SECONDS",
+                   help="with --wal-sync: seconds a commit waits for its "
+                        "fold before failing")
     s.add_argument("--lease-wait", type=float, default=60.0,
                    metavar="SECONDS",
                    help="Phase 1: seconds to wait for a contested write "
@@ -428,6 +439,7 @@ def main(argv=None) -> int:
             default_password=default_password,
             wal=args.wal, wal_self_apply=args.wal_self_apply,
             wal_max_retries=args.wal_max_retries,
+            wal_sync=args.wal_sync, wal_sync_timeout=args.wal_sync_timeout,
             lease_wait=args.lease_wait, tx_lease_ttl=args.tx_lease_ttl)
         instances_src = args.instances or _cfg.get("instances")
         store_root = args.store_root or _cfg.get("store_root")

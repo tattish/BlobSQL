@@ -80,7 +80,20 @@ blobsql --store fs:///data/app serve --wal --port 5432
 #          --wal-self-apply N (opportunistic self-apply threshold)
 #          --wal-max-retries N (internal retries of an autocommit write
 #   that keeps losing the snapshot race; default 10)
+#          --wal-sync (full-sync mode: ack only after fold, see below)
+#          --wal-sync-timeout SECONDS (default 30)
 ```
+
+**Full-sync mode (`--wal-sync`)**: a write returns success only after
+its own WAL entry is **folded into the manifest** (its `(seq, writer)`
+pair appears in the applied ring), via self-apply + poll. Success then
+implies folded implies permanent — a folded entry can never be
+tombstoned — which closes the append-to-fold silent-loss window: guard
+rejections (including ring-aging false tombstones on large tails)
+surface as retryable errors (`40001`) instead of silent loss. Cost: one
+fold pass of latency per commit (concurrent writers share apply runs).
+Do not mix sync and async WAL writers on the same database. Design and
+verification: [wal-sync-mode.md](wal-sync-mode.md).
 
 Semantics per write path:
 
@@ -119,12 +132,11 @@ are tombstoned get a retryable snapshot-stale error.
 
 Limits: do not run Phase-1 and WAL writers against the same database
 concurrently (WAL sessions take no lease, so the Phase-1 lease does not
-serialize them); a cross-process applier does not share the container
-lock, so a narrow residual window remains — a writer whose pair-check
-passes can still be tombstoned later in a rare triple-coincidence case
-(the asynchronous protocol cannot fully close this without synchronous
-confirmation; the safe direction is preferred — the design for full
-closure is [wal-sync-mode.md](wal-sync-mode.md)); every committed write
+serialize them); in async mode a writer whose pair-check passes can
+still be tombstoned later (multi-writer base retraction, or ring-aging
+false tombstones on tails larger than the ring bound — reproduced) —
+use `--wal-sync` for writes that must not be silently lost (see above);
+every committed write
 appends one chain entry, so run `blobsql compact` periodically like any
 delta-mode usage.
 

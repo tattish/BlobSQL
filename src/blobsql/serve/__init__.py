@@ -698,6 +698,13 @@ class Backend:
     not serialize them.
     wal_self_apply: opportunistic self-apply threshold passed to write
     sessions (0 = never).
+    wal_sync: full-sync mode - WAL writes return success only after their
+    entry is folded into the manifest (applied ring), closing the
+    append-to-fold silent-loss window; costs one fold pass of latency
+    per commit. Requires wal=True. Do not mix sync and async WAL writers
+    on the same database.
+    wal_sync_timeout: seconds a full-sync commit waits for its fold
+    before failing.
     wal_max_retries: bounded internal retries of an autocommit WAL write
     that keeps losing the snapshot race (then the client gets 40001).
     lease_wait / tx_lease_ttl: Phase 1 lease tuning - wait up to
@@ -713,7 +720,8 @@ class Backend:
                  router: InstanceRouter | None = None,
                  wal: bool = False, wal_self_apply: int = 0,
                  wal_max_retries: int = 10, lease_wait: float = 60.0,
-                 tx_lease_ttl: float = TX_LEASE_TTL):
+                 tx_lease_ttl: float = TX_LEASE_TTL,
+                 wal_sync: bool = False, wal_sync_timeout: float = 30.0):
         if router is None:
             if container is None:
                 raise ValueError(
@@ -721,6 +729,8 @@ class Backend:
             router = SingleContainerRouter(container)
         if auth not in ("trust", "password", "md5", "scram"):
             raise ValueError(f"unknown auth mode: {auth!r}")
+        if wal_sync and not wal:
+            raise ValueError("wal_sync requires wal=True")
         self.router = router
         self.snapshot_dir = snapshot_dir
         self.auth = auth
@@ -730,8 +740,17 @@ class Backend:
         self.wal = wal
         self.wal_self_apply = wal_self_apply
         self.wal_max_retries = max(1, wal_max_retries)
+        self.wal_sync = wal_sync
+        self.wal_sync_timeout = wal_sync_timeout
         self.lease_wait = lease_wait
         self.tx_lease_ttl = tx_lease_ttl
+
+    @property
+    def _write_consistency(self) -> str:
+        """Consistency level for WAL write sessions: "folded" in full-sync
+        mode (success only after the entry is folded into the manifest),
+        "strong" otherwise (read-your-writes via entry read-back)."""
+        return "folded" if self.wal_sync else "strong"
 
     # -- identity / catalog / auth ------------------------------------------
 
@@ -796,11 +815,12 @@ class Backend:
         # 40001); the client retries the whole transaction.
         session = WriteSession(state.container, state.db_name,
                                owner=state.user or None,
-                               consistency="strong",
+                               consistency=self._write_consistency,
                                lease_ttl=self.tx_lease_ttl,
                                lease_wait=self.lease_wait,
                                wal=self.wal, delta=self.wal,
-                               wal_self_apply_threshold=self.wal_self_apply)
+                               wal_self_apply_threshold=self.wal_self_apply,
+                               wal_fold_timeout=self.wal_sync_timeout)
         session.__enter__()
         state.tx = session
         state.tx_conn = session.connect()
@@ -878,9 +898,10 @@ class Backend:
             try:
                 with WriteSession(state.container, state.db_name,
                                   owner=state.user or None,
-                                  consistency="strong",
+                                  consistency=self._write_consistency,
                                   wal=True, delta=True,
-                                  wal_self_apply_threshold=self.wal_self_apply
+                                  wal_self_apply_threshold=self.wal_self_apply,
+                                  wal_fold_timeout=self.wal_sync_timeout
                                   ) as session:
                     conn = session.connect()
                     self._prepare_conn(conn, state.wire_name)

@@ -94,9 +94,13 @@ class WriteSession:
                  consistency: str = "eventual", *,
                  wal: bool = False,
                  wal_self_apply_threshold: int = 0,
+                 wal_fold_timeout: float = 30.0,
                  writer_id: str | None = None):
-        """consistency: "eventual" (default) or "strong" (read-your-writes:
-        block after commit until the commit is visible to a fresh poll).
+        """consistency: "eventual" (default), "strong" (read-your-writes:
+        block after commit until the commit is visible to a fresh poll),
+        or "folded" (full sync, WAL mode only: block after append until
+        our entry is FOLDED into the manifest - success then implies the
+        write is permanent, closing the append-to-fold silent-loss window).
 
         tables: restrict this session to the given tables. The session then
         leases only the domains those tables' tablespaces live on, so writers
@@ -112,9 +116,13 @@ class WriteSession:
         wal_self_apply_threshold: if > 0 and the WAL tail has at least this
         many pending entries after append, the session opportunistically
         runs one apply tick on exit. 0 = never self-apply.
+        wal_fold_timeout: with consistency="folded", seconds to wait for
+        our entry to be folded before failing with WriteConflict.
         """
-        if consistency not in ("eventual", "strong"):
+        if consistency not in ("eventual", "strong", "folded"):
             raise ValueError(f"unknown consistency: {consistency!r}")
+        if consistency == "folded" and not wal:
+            raise ValueError("consistency='folded' requires wal=True")
         self.container = container
         self.db_name = db_name
         self.owner = owner
@@ -125,6 +133,7 @@ class WriteSession:
         self.consistency = consistency
         self.wal = wal
         self.wal_self_apply_threshold = wal_self_apply_threshold
+        self.wal_fold_timeout = wal_fold_timeout
         self.writer_id = writer_id
         self.lease: dict | None = None
         self.workdir: str | None = None
@@ -630,6 +639,8 @@ class WriteSession:
             self.committed_version = base_version + 1
             if self.consistency == "strong":
                 self._await_wal_visibility(seq, writer)
+            if self.consistency == "folded":
+                self._await_wal_fold(seq, writer, self.wal_fold_timeout)
             return self.committed_version
         raise WriteConflict(
             f"could not commit WAL entry for {self.db_name!r} after 50 attempts")
@@ -734,6 +745,95 @@ class WriteSession:
                     pass
                 raise WalSnapshotStale()
             return seq
+
+    def _await_wal_fold(self, seq: int, writer: str,
+                        timeout: float = 30.0) -> None:
+        """Full-sync mode (consistency="folded"): block until OUR entry is
+        FOLDED into the manifest, then return success.
+
+        This is the sound linearization point. The append-to-check protocol
+        acks at append time, but the applier's consistency guard re-validates
+        at FOLD time - so an entry the writer already acknowledged can still
+        be tombstoned later (silent loss). A folded entry can never be
+        tombstoned (tombstones only apply to pending entries; the fold is in
+        the append-only chain), so success-after-fold closes the window:
+
+        - own pair in the applied ring -> the guard approved the fold;
+          the write is permanent. Return success.
+        - own pair in the skipped ring -> the guard tombstoned us; the
+          waiter SEES it (unlike the async ack) and gets a retryable
+          WalSnapshotStale instead of silent loss.
+        - seq <= wal_seq with the pair in neither ring -> processed but
+          aged out of both bounded rings, or stranded: run one repair
+          pass (apply_wal folds stranded entries guard-checked), then
+          re-classify; if still ambiguous, fail rather than guess.
+        - still pending at the deadline -> no applier made it in time;
+          retract (safe: seq > wal_seq means definitely unprocessed) and
+          fail with WriteConflict. A late fold after the timeout is the
+          usual at-least-once duplicate risk, as with any crash window.
+
+        Self-apply first so the common case folds our entry in one pass
+        instead of waiting for the next background applier tick; lease
+        contention just means another applier is running - poll instead.
+        """
+        from .wal import wal_key
+        c = self.container
+        try:
+            c.apply_wal(self.db_name)
+        except Exception:
+            pass  # lease held by another applier, or nothing to do
+        deadline = time.monotonic() + timeout
+        polls = 0
+        while True:
+            manifest = c._fetch_manifest()
+            if (seq, writer) in manifest.wal_applied_set():
+                return
+            if (seq, writer) in manifest.wal_skipped_set():
+                try:
+                    c.store.delete(wal_key(self.db_name, seq))
+                except NotFound:
+                    pass
+                raise WalSnapshotStale(
+                    f"WAL entry {seq} for {self.db_name!r} was tombstoned "
+                    f"by the consistency guard before it could fold")
+            if seq <= manifest.wal_seq:
+                # processed (or stranded) but the pair aged out of both
+                # bounded rings: one repair pass, then re-classify
+                try:
+                    c.apply_wal(self.db_name)
+                except Exception:
+                    pass
+                manifest = c._fetch_manifest()
+                if (seq, writer) in manifest.wal_applied_set():
+                    return
+                if (seq, writer) in manifest.wal_skipped_set():
+                    try:
+                        c.store.delete(wal_key(self.db_name, seq))
+                    except NotFound:
+                        pass
+                    raise WalSnapshotStale(
+                        f"WAL entry {seq} for {self.db_name!r} was "
+                        f"tombstoned by the consistency guard")
+                raise WriteConflict(
+                    f"WAL entry {seq} for {self.db_name!r} aged out of the "
+                    f"manifest rings before its fold could be confirmed")
+            if time.monotonic() >= deadline:
+                try:
+                    c.store.delete(wal_key(self.db_name, seq))
+                except NotFound:
+                    pass
+                raise WriteConflict(
+                    f"WAL entry {seq} for {self.db_name!r} was not folded "
+                    f"within {timeout}s (is an applier running?)")
+            polls += 1
+            if polls % 10 == 0:
+                # periodic self-apply retry: the first attempt may have
+                # lost the lease race while our entry was not yet appended
+                try:
+                    c.apply_wal(self.db_name)
+                except Exception:
+                    pass
+            time.sleep(0.05)
 
     def _await_wal_visibility(self, seq: int, writer: str,
                               timeout: float = 30.0) -> None:
