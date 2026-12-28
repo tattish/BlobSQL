@@ -42,7 +42,9 @@ Findings:
 1. **Batch shape dominates.** Every autocommit statement pays a fixed
    per-session cost (lease, snapshot, block diff, upload, manifest CAS).
    One large COPY amortizes it; many small ones drown in it. Throughput
-   rises with batch size.
+   rises with batch size. A second fixed cost scales with **block
+   count**, not rows — measured in "Block size drives per-load overhead"
+   below.
 2. **Index maintenance is cheap** for a simple B-tree append (70k vs 72k
    rows/s); drop-index/load/recreate remains available as plain SQL for
    heavier indexes.
@@ -80,8 +82,9 @@ Server support this required (now implemented):
   date/timestamp/numeric columns are refused loudly (0A000) rather than
   silently misdecoded.
 
-Measured (fs:// backend, default 4 MiB blocks, 100k rows, id BIGINT /
-name VARCHAR / score DOUBLE, source Parquet written by DuckDB itself):
+Measured (fs:// backend, 4 MiB blocks, 100k rows, id BIGINT /
+name VARCHAR / score DOUBLE, source Parquet written by DuckDB itself;
+the block-size effect is quantified in the next section):
 
 | Scenario | Throughput |
 |---|---|
@@ -89,15 +92,54 @@ name VARCHAR / score DOUBLE, source Parquet written by DuckDB itself):
 | DuckDB explicit BEGIN/COMMIT around the same INSERT | 117k rows/s |
 | Direct wire COPY of the same rows (text, baseline) | 120k rows/s |
 
-DuckDB-over-pgwire runs at parity with the raw wire COPY ceiling — the
-protocol is not the bottleneck; per-session commit cost and block upload
-are (see Part 1). With 4 KiB blocks the same load drops to ~12k rows/s,
-confirming block count, not row count, drives per-load overhead.
+DuckDB-over-pgwire runs at parity with the raw wire COPY ceiling — at
+a sane block size the protocol is not the bottleneck (see the next
+section for what is). Note DuckDB wraps even a plain INSERT in its own
+BEGIN/COMMIT, so both DuckDB rows above are one write session each;
+their difference is noise.
 
 Caveats: type fidelity is gated on the wire-safe OID set (date/timestamp
 fall back to value inference on results); binary COPY input for those
 types is refused until their codecs land. DuckDB reads results back via
 `COPY ... TO STDOUT (FORMAT BINARY)`, which is supported.
+
+## Block size drives per-load overhead (measured)
+
+Controlled experiment: the same 100k-row load (~2.7 MB of database,
+id BIGINT / name VARCHAR / score DOUBLE) committed once, at two block
+sizes, measured both directly through the engine (`WriteSession`) and
+through the pgwire/DuckDB path above. Block size is fixed at container
+creation (`Container.create(blocksize=...)`, default 4 MiB,
+`manifest.DEFAULT_BLOCKSIZE`).
+
+| Block size | Blocks in manifest | Engine direct | Wire / DuckDB |
+|---|---|---|---|
+| 4 KiB | 656 | 13.5k rows/s | ~12k rows/s |
+| 4 MiB (default) | 1 | 574k rows/s | ~120k rows/s |
+
+Findings:
+
+1. **Per-load overhead scales with block count, not row count.** The
+   data volume is identical (~2.7 MB); only the block count changes
+   (656 vs 1), and throughput moves ~40x on the direct path and ~10x on
+   the wire path. Every commit uploads each changed block with a
+   sequential head+put (`_upload_blocks_to`) and the manifest lists
+   every block, so each block pays a fixed cost per commit.
+2. **On real object stores the amplification is worse**: each block
+   costs 2 RTTs serially today (Part 1.3 proposes parallel upload), so
+   a 656-block commit is ~1300 serial RTTs before any data flows.
+3. **The default 4 MiB block size is the right choice for bulk load.**
+   Small blocks punish a load ~10x through the wire and ~40x directly;
+   large blocks amortize the per-commit fixed cost over the whole load.
+4. **At 4 MiB the wire path becomes the bottleneck** (~120k rows/s vs
+   the engine's ~574k rows/s on the same data): pgwire framing, COPY
+   parsing and per-row Python binding cost more than the store work.
+   The native `import-delta` path (Part 2) bypasses this entirely.
+
+Caveat: the baseline table at the top was measured on older code with
+different row shapes (~90-byte 4-column rows), so its absolute numbers
+are not directly comparable; the block-size comparison here is
+same-code, same-data, controlled.
 
 ## Part 1 — wire-path fast fixes (COPY streaming + engine overhead)
 

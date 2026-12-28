@@ -281,6 +281,13 @@ Legacy modes are kept for tools integration; SCRAM-SHA-256 is the real mode.
   whose binary form is well-defined: bool, bytea, int2/4/8, float4/8,
   text/varchar, uuid). Quoted and `"public"`-qualified identifiers are
   accepted.
+- DuckDB's postgres writer (verified by packet capture) always sends
+  `COPY "public"."table" ("col", ...) FROM STDIN (FORMAT BINARY)` with
+  quoted, schema-qualified identifiers, wrapped in
+  `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ` ... `COMMIT` — so
+  one DuckDB `INSERT INTO attached_table SELECT ...` is one write session
+  and one atomic commit, lease held for the whole load. It reads results
+  back via `COPY ... TO STDOUT (FORMAT BINARY)`.
 - `COPY (query) | table TO STDOUT` in text format and the PostgreSQL
   binary format — DuckDB's postgres extension reads all result data this
   way.
