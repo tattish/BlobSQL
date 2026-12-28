@@ -202,6 +202,34 @@ The CLI `write` command automatically retries on `WalSnapshotStale` and
 `IntegrityError` (the working copy may include a concurrent writer's
 pending WAL entry).
 
+### PostgreSQL wire interface (pgwire)
+
+`blobsql serve` exposes blobsql databases over the PostgreSQL wire protocol
+v3, so standard clients (psycopg3, DuckDB's postgres extension, psql) can
+connect. Strictly additive: the SQLite CLI and Python API are unchanged, and
+every write still goes through the normal serverless writer path — the
+server holds no authoritative state and can be killed at any moment without
+losing committed data.
+
+```
+blobsql --store fs:///data/app serve --port 5432 --auth scram --user app --password secret
+# instance mode: each lakebase instance is its own container; branches are
+# databases within it (forked with `blobsql copy`, copy-on-write):
+blobsql serve --instances instances.json --users users.json --auth scram
+# connect with dbname "app" (the instance's main database) or "app/branch1"
+```
+
+Design points: single-writer topology; instance = container, branch =
+database within it (no cross-instance branching); schemas flattened to
+`public`; SCRAM-SHA-256 auth with ephemeral startup-injected user config
+and per-database CONNECT grants; simple + extended query protocols,
+explicit transactions, COPY IN/OUT (text + binary), and a
+pg_catalog/information_schema emulation subset. Verified with psycopg3 and
+DuckDB (ATTACH over trust and SCRAM).
+
+Full design and the supported-functionality list:
+[docs/pgwire-interface.md](docs/pgwire-interface.md).
+
 ## License
 
 blobsql is released under the MIT License. See the `LICENSE` file for the

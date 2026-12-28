@@ -1,0 +1,247 @@
+# PostgreSQL wire interface (pgwire)
+
+`blobsql serve` exposes blobsql databases over the PostgreSQL wire protocol
+v3, so standard PostgreSQL clients — psycopg3, DuckDB's postgres extension,
+psql — can connect and query. The primary consumer is Saman's Lakebase,
+which is redesigned to run on blobsql (each lakebase instance = one blobsql
+container).
+
+## Goals and constraints
+
+- **Strictly additive.** The SQLite CLI and Python API are unchanged; the
+  wire frontend is a new module (`src/blobsql/serve/`) that reuses the
+  existing reader/writer paths.
+- **Durability stays entirely a property of the object store.** Every write
+  goes through the normal serverless writer path (lease → local SQLite
+  working copy → block upload → atomic manifest CAS). The server holds no
+  authoritative state and can be killed at any moment without losing
+  committed data; configuration (users, instance map) is ephemeral,
+  startup-injected config.
+- **Single-writer topology.** Saman's control planes are single machines;
+  one connection may hold the write lease for a whole BEGIN..COMMIT span.
+  Concurrent-write performance work (WAL integration in the server,
+  tablespace-aware leasing, lease-wait tuning, multi-writer scenarios) is
+  long-term backlog, not current scope.
+- **Only the features needed now.** The compatibility suite lives in Saman;
+  this doc lists what is implemented and what is deliberately not.
+- **Dialect-agnostic core.** The serve package is split so further
+  frontends (e.g. a MongoDB wire protocol) can be added without touching
+  the execution engine.
+
+## Architecture
+
+```
+src/blobsql/serve/__init__.py   dialect-agnostic core
+src/blobsql/serve/pgwire.py     PostgreSQL wire protocol v3 handler
+src/blobsql/serve/scram.py     SCRAM-SHA-256 server-side auth
+src/blobsql/cli.py              `blobsql serve` subcommand
+tests/test_pgwire.py            stdlib-only protocol client + tests
+```
+
+- `Backend` — maps a client-visible database name to a blobsql database
+  (through an `InstanceRouter`), holds the auth configuration, and executes
+  SQL through the existing reader/writer paths. Shared by all connections.
+- `ConnectionState` — per-connection context: the resolved database and the
+  explicit transaction (one `WriteSession` whose lease is held for the whole
+  BEGIN..COMMIT span, plus its working-copy connection). Dropping the
+  connection rolls the transaction back.
+- `Server` — generic threaded TCP server; a frontend only supplies a handler
+  class `handler(sock, backend)` with a `run()` method.
+- `PGHandler` — protocol framing, startup negotiation, authentication, the
+  simple and extended query loops, COPY, and SQLSTATE error mapping.
+
+Reads run on the blobsql read path (no lease, snapshot cache through the
+block cache); writes run on the serverless write path with
+`consistency="strong"` (a committed write is visible to a fresh poll before
+the commit returns, so the next connection sees it).
+
+## Instance model (lakebase mapping)
+
+- **Instance = own blobsql container.** Each lakebase instance gets its own
+  store + manifest, inheriting the manifest version chain, container
+  timepoints (`poll_at`), and multiversion blocks as designed.
+- **Branch = database within the instance's container**, forked with
+  `Container.copy_database` — verified to share all blocks with no data
+  movement, i.e. an instant copy-on-write fork with its own chain version,
+  WAL, and lease. This is Neon's project→branches model on blobsql's native
+  mechanism.
+- **No cross-instance branching** (matches Neon/Databricks: instances are
+  branched individually, never as a fleet at a version). Blocks are
+  container-scoped, so a cross-instance copy is a full copy.
+- **Routing:** the startup packet's `database` name resolves as
+  `instance` → the container's `main` database (configurable with
+  `--default-db`), and `instance/branch` → the `branch` database. Unknown
+  instances/branches are rejected at startup with `3D000`.
+- **`pg_database`** lists the routed container's databases as wire names
+  (the instance's branches); `current_database()` and
+  `information_schema.tables.table_catalog` report the wire name.
+- **Schemas are flattened to `public`.** Multi-schema support is deferred;
+  Databricks catalogs/schemas are a separate control-plane metadata layer,
+  resolved by the query layer, never by the PG server.
+
+## Running
+
+Legacy single-container mode (the PG database name is the blobsql database
+name inside the one container):
+
+```
+blobsql --store fs:///data/app serve --port 5432 --auth scram \
+        --user app --password secret
+```
+
+Instance mode — explicit map (any backend):
+
+```
+# instances.json: {"app": "s3://bucket-app?...", "analytics": "fs:///data/analytics"}
+# users.json:     {"users": {"app": {"password": "secret", "databases": ["app"]}}}
+blobsql serve --instances instances.json --users users.json --auth scram --port 5432
+# connect with dbname "app" (main database) or "app/branch1" (branch)
+```
+
+Instance mode — `fs://` root convention (containers opened lazily at
+`<root>/<instance>`):
+
+```
+blobsql serve --store-root fs:///data/instances --port 5432
+```
+
+All of this can also live in the JSON config file (`"instances"`,
+`"store_root"`, `"users"`, `"cache"` keys), which is the natural shape for
+a control plane launching the server.
+
+## Authentication and authorization
+
+Auth modes (`--auth`): `trust`, `password` (cleartext), `md5`, `scram`.
+Legacy modes are kept for tools integration; SCRAM-SHA-256 is the real mode.
+
+- **SCRAM-SHA-256** (RFC 5802 / RFC 7677, no channel binding — the frontend
+  refuses SSL, so only the `n,,`/`y,,` GS2 headers are accepted). Verifiers
+  are computed from the configured plaintext password on the fly (fresh
+  salt per handshake, PBKDF2-HMAC-SHA256, 4096 iterations), or parsed from
+  a precomputed PostgreSQL `pg_authid`-format verifier
+  (`SCRAM-SHA-256$<iterations>:<salt>$<stored-key>:<server-key>`), so a
+  credential store can hold verifiers instead of plaintext. Unknown users
+  get a full mock exchange that fails at the proof check (no user
+  enumeration), like PostgreSQL's mock authentication. Validated against
+  the RFC 7677 example vector and real psycopg3/DuckDB clients.
+- **User configuration is ephemeral, startup-injected** (`--users` JSON
+  file, `BLOBSQL_SERVE_USERS`, or a `"users"` config key) — the server
+  holds no authoritative user database. Entries are a plain password
+  string, or `{"password": ..., "verifier": ..., "databases": [...]}`.
+- **`authorize(user, database)`** is a CONNECT-grant hook mirroring
+  PostgreSQL's per-database CONNECT privilege: default allow; a user entry
+  with a `databases` list is restricted to those wire names, denial is
+  `42501` (FATAL at startup).
+
+## Supported PostgreSQL functionality
+
+**Protocols**
+
+- Startup protocol v3; SSL/GSSAPI requests refused (`N`) with plain
+  continuation; cancel requests accepted.
+- Simple query protocol, including multi-statement batches: all-read
+  batches run on the read path; a batch containing a write runs as ONE
+  implicit transaction (one write session, one atomic manifest commit);
+  transaction-control keywords dispatch per statement.
+- Extended query protocol (Parse/Bind/Describe/Execute/Sync/Flush/Close) —
+  what psycopg3 uses by default — with `$n` parameters translated
+  quote-aware to `?` placeholders, text and binary parameter formats,
+  named prepared statements and portals.
+- `COPY table [(cols)] FROM STDIN` over both simple and extended protocols
+  (text format, `\N` nulls, backslash escapes).
+- `COPY (query) | table TO STDOUT` in text format and the PostgreSQL
+  binary format — DuckDB's postgres extension reads all result data this
+  way.
+
+**Transactions**
+
+- `BEGIN`/`START`, `COMMIT`/`END`, `ROLLBACK`, `SAVEPOINT`/`RELEASE`/
+  `ROLLBACK TO` (passed through to SQLite).
+- Failed-transaction state: statements inside a failed transaction are
+  rejected with `25P02` until rollback; `COMMIT` in a failed transaction
+  rolls back and reports `ROLLBACK`, as PostgreSQL does.
+- An explicit transaction holds one write session (and its lease) for the
+  whole BEGIN..COMMIT span — safe in the single-writer topology this
+  frontend targets (lease TTL 3600 s).
+- Connection drop rolls back the open transaction; `ReadyForQuery` carries
+  the real idle/in-transaction/failed status byte.
+- `DISCARD ALL` is a no-op outside transactions (error inside one).
+
+**Catalog emulation** (subset, built in-memory per query from
+`sqlite_master` when the query references catalog objects)
+
+- `information_schema.tables`, `information_schema.columns`.
+- `pg_catalog`: `pg_namespace`, `pg_class`, `pg_attribute`, `pg_type`,
+  `pg_description`, `pg_constraint`, `pg_indexes`, `pg_settings`,
+  `pg_database`, `pg_tables`, `pg_enum`.
+- Unqualified catalog names resolve through TEMP views onto the attached
+  `pg_catalog` database (real PostgreSQL resolves them through the implicit
+  pg_catalog search path; DuckDB's postgres extension relies on this).
+- Base types carry PostgreSQL's conventional OIDs; SQLite declared types
+  map to pg typenames for the catalog.
+
+**SQL compatibility rewrites** (applied to every statement)
+
+- `"public".` schema qualifier stripped (the only emulated schema).
+- `expr::type` cast syntax rewritten to `CAST(expr AS type)`.
+- Column aliases colliding with SQLite reserved words quoted
+  (e.g. DuckDB emits `AS notnull`).
+
+**Scalar functions**: `version()`, `current_database()`,
+`current_setting(name)` (timezone, server_version,
+standard_conforming_strings, client_encoding), `pg_encoding_to_char()`,
+`to_regclass()`, `split_part()`.
+
+**Type mapping** (text result format): int → int8 (20), float → float8
+(701), str → text (25), bytes → bytea (17, `\x` hex), bool → bool (16),
+NULL → length -1. Column OIDs are inferred from the first non-NULL value;
+columns of empty result sets are reported as text. Binary parameter
+decoding supports bool/int2/int4/int8/float4/float8/bytea/string OIDs.
+
+**Error mapping** (SQLSTATE): unique violation `23505`, foreign key `23503`,
+not-null `23502`, undefined table `42P01`, undefined column `42703`,
+syntax error `42601`, unknown database `3D000`, authentication failed
+`28P01`, insufficient privilege `42501`, failed transaction `25P02`,
+duplicate/no transaction `25001`/`25P01`, serialization failure `40001`,
+lock not available `55P03`, read-only `25006`, bad COPY format `22P04`,
+feature not supported `0A000`.
+
+## Verified clients
+
+- **psycopg3 3.3.11**: default transaction mode (issues BEGIN itself),
+  autocommit, parameterized queries, rollback, `UniqueViolation` with
+  sqlstate 23505, `cursor.copy()` with NULLs and inside transactions,
+  SCRAM login, instance/branch routing, CONNECT-grant denials.
+- **DuckDB 2.0.1**: `ATTACH ... (TYPE postgres)` over both trust and
+  SCRAM-SHA-256; catalog discovery queries execute; SELECTs return correct
+  rows; tables loaded via COPY by another client are visible (cross-client
+  visibility through the store); kill-server durability proven (a fresh
+  container + cache reads writes made through the server directly from the
+  store).
+
+## Known limitations (deliberately not implemented yet)
+
+- `RETURNING` (rejected at Parse with `0A000`), binary result formats,
+  writable CTEs (`WITH ... INSERT/UPDATE/DELETE`).
+- Multi-schema: only `public` exists; schema-qualified names beyond it are
+  rejected. The schema→database mapping option is deferred.
+- No admin SQL surface: instance/branch lifecycle goes through the blobsql
+  API/CLI (`create`, `copy`, `delete`), not through the wire protocol.
+- The server uses Phase-1 write sessions; WAL-mode integration in the
+  server, tablespace-aware leasing, and lease-wait tuning are backlog.
+- Multi-writer scenarios are out of scope (single-writer topology). Note
+  also that the `fs://` test emulator's concurrency semantics differ from
+  real object stores — see
+  [fs-backend-concurrency.md](fs-backend-concurrency.md) before
+  interpreting `fs://` concurrency test failures.
+
+## Testing
+
+`tests/test_pgwire.py` (52 tests) uses a stdlib-only `PGClient` that speaks
+the simple, extended, COPY, and SCRAM protocols directly over a socket — no
+psycopg dependency. Coverage includes the RFC 7677 example vector, SCRAM
+handshakes (success, wrong password, unknown user, precomputed verifier,
+default password), CONNECT grants, instance routing/isolation/`pg_database`
+listing, the root-prefix router, and the durability property (writes
+committed through the server are read straight from the container,
+bypassing the server). CI runs the suite on Python 3.13.
