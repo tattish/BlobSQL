@@ -240,11 +240,16 @@ def split_statements(sql: str) -> list[str]:
 
 
 _COPY_FROM_STDIN = re.compile(
-    r"^\s*COPY\s+(\S+?)(?:\s*\(([^)]*)\))?\s+FROM\s+STDIN\b", re.I | re.S)
+    r'^\s*COPY\s+((?:"[^"]+"|[A-Za-z_][\w$]*)'
+    r'(?:\s*\.\s*(?:"[^"]+"|[A-Za-z_][\w$]*))*)'
+    r'(?:\s*\(([^)]*)\))?\s+FROM\s+STDIN\b'
+    r'(?:\s*(?:WITH\s*)?\(\s*FORMAT\s+(\w+)\s*\))?',
+    re.I | re.S)
 
 
-def parse_copy_from_stdin(sql: str) -> tuple[str, list[str] | None] | None:
-    """If sql is a COPY <table> [(cols)] FROM STDIN, return (table, cols).
+def parse_copy_from_stdin(sql: str) -> tuple[str, list[str] | None, str] | None:
+    """If sql is a COPY <table> [(cols)] FROM STDIN [(FORMAT f)], return
+    (table, cols, fmt) with fmt "text" or "binary".
 
     Schema-qualified names keep only the table part if the schema is
     "public"; other schemas are rejected (schema mapping is a later phase).
@@ -253,16 +258,21 @@ def parse_copy_from_stdin(sql: str) -> tuple[str, list[str] | None] | None:
     m = _COPY_FROM_STDIN.match(_strip_leading_comments(sql))
     if not m:
         return None
-    table = m.group(1).strip().strip('"')
-    if "." in table:
-        schema, _, table = table.partition(".")
-        if schema.strip('"').lower() != "public":
-            raise UnsupportedStatement(
-                f"schema-qualified COPY is not supported yet: {m.group(1)}")
+    parts = _qualified_parts(m.group(1))
+    if not parts:
+        raise UnsupportedStatement(f"invalid COPY target: {m.group(1)!r}")
+    if len(parts) > 2 or (len(parts) == 2 and parts[0].lower() != "public"):
+        raise UnsupportedStatement(
+            f"schema-qualified COPY is not supported yet: {m.group(1)}")
+    table = parts[-1]
     cols = None
     if m.group(2):
-        cols = [c.strip().strip('"') for c in m.group(2).split(",")]
-    return table, cols
+        cols = [_unquote_ident(c) for c in _split_quoted(m.group(2), ",")]
+    fmt = (m.group(3) or "text").lower()
+    if fmt not in ("text", "binary"):
+        raise UnsupportedStatement(
+            f"COPY FORMAT {fmt.upper()} is not supported yet")
+    return table, cols, fmt
 
 
 _COPY_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
@@ -342,7 +352,7 @@ def parse_copy_to_stdout(sql: str) -> tuple[str, str] | None:
         query = rest[1:i]
         rest = rest[i + 1:].lstrip()
     else:
-        m2 = re.match(r'([A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?|"[^"]+")',
+        m2 = re.match(rf'({_IDENT_RE_SRC}(?:\s*\.\s*{_IDENT_RE_SRC})*)',
                       rest)
         if not m2:
             return None
@@ -510,6 +520,48 @@ def _unquote_ident(token: str) -> str:
     return token
 
 
+def _split_quoted(s: str, sep: str) -> list[str]:
+    """Split s on sep characters outside double-quoted sections."""
+    parts: list[str] = []
+    cur: list[str] = []
+    in_q = False
+    i = 0
+    while i < len(s):
+        ch = s[i]
+        if in_q:
+            cur.append(ch)
+            if ch == '"':
+                if s[i + 1:i + 2] == '"':
+                    cur.append('"')
+                    i += 2
+                    continue
+                in_q = False
+            i += 1
+        elif ch == '"':
+            in_q = True
+            cur.append(ch)
+            i += 1
+        elif ch == sep:
+            parts.append("".join(cur))
+            cur = []
+            i += 1
+        else:
+            cur.append(ch)
+            i += 1
+    parts.append("".join(cur))
+    return parts
+
+
+def _qualified_parts(name: str) -> list[str]:
+    """Split a possibly schema-qualified identifier into unquoted parts.
+
+    Dots inside double quotes do not split; ``""`` inside quotes is an
+    escaped quote. Used where a client sends ``"public"."items"`` style
+    names (DuckDB's postgres writer does exactly this for COPY).
+    """
+    return [_unquote_ident(p) for p in _split_quoted(name, ".") if p.strip()]
+
+
 def _current_setting(name) -> str | None:
     if name is None:
         return None
@@ -521,7 +573,8 @@ def _current_setting(name) -> str | None:
 def _to_regclass(conn: sqlite3.Connection, name) -> str | None:
     if not name:
         return None
-    table = str(name).split(".")[-1].strip('"')
+    parts = _qualified_parts(str(name))
+    table = parts[-1] if parts else ""
     row = conn.execute(
         "SELECT name FROM main.sqlite_master WHERE name = ?",
         (table,)).fetchone()
@@ -1313,8 +1366,15 @@ class Backend:
         (no commit - the transaction owns it), otherwise in one autocommit
         write session.
         """
-        quote_ident(table)
         rows = parse_copy_text(data, len(columns))
+        return self.insert_copy_rows(state, table, columns, rows)
+
+    def insert_copy_rows(self, state: ConnectionState, table: str,
+                         columns: list[str], rows: list[tuple]) -> int:
+        """Insert already-decoded COPY rows (from the text or binary wire
+        format); returns the row count. Same transaction/WAL/autocommit
+        semantics as execute_copy."""
+        quote_ident(table)
         if not rows:
             return 0
         if state.in_tx:
@@ -1338,6 +1398,42 @@ class Backend:
                 conn.close()
             session.commit()
             return len(rows)
+
+    def copy_column_oids(self, state: ConnectionState, table: str,
+                         columns: list[str]) -> list[int]:
+        """pg type OID per COPY target column, from the same declared-type
+        mapping the catalog emulation reports (pg_attribute.atttypid /
+        information_schema), so a client's binary encoding matches what
+        the frontend decodes."""
+        quote_ident(table)
+        for c in columns:
+            quote_ident(c)
+        if state.in_tx:
+            return self._table_column_oids(state.tx_conn, table, columns)
+        reader = Reader(state.container, state.db_name, self._snapdir(state))
+        conn = reader.connect()
+        self._prepare_conn(conn, state.wire_name)
+        try:
+            return self._table_column_oids(conn, table, columns)
+        finally:
+            conn.close()
+
+    @classmethod
+    def _table_column_oids(cls, conn: sqlite3.Connection, table: str,
+                           columns: list[str]) -> list[int]:
+        rows = conn.execute(
+            f"PRAGMA table_info({quote_ident(table)})").fetchall()
+        if not rows:
+            raise UndefinedTable(f'table "{table}" does not exist')
+        decls = {r[1].lower(): r[2] for r in rows}
+        oids: list[int] = []
+        for c in columns:
+            if c.lower() not in decls:
+                raise UnsupportedStatement(
+                    f'column "{c}" of relation "{table}" does not exist')
+            typname = _decl_to_typname(decls[c.lower()])
+            oids.append(cls._TYPENAME_OID.get(typname, 1700))
+        return oids
 
     @staticmethod
     def _insert_rows(conn: sqlite3.Connection, table: str,

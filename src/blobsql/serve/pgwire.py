@@ -8,7 +8,7 @@ instance mode: ``instance`` -> container's main database,
 the extended query protocol (Parse/Bind/Describe/Execute/Sync - what
 psycopg3 uses by default) with $n parameters, explicit transactions
 (BEGIN/COMMIT/ROLLBACK, SAVEPOINT passthrough, failed-transaction state),
-COPY FROM STDIN / COPY TO STDOUT, pg_catalog / information_schema
+COPY FROM STDIN (text and binary formats) / COPY TO STDOUT, pg_catalog / information_schema
 emulation, text-format results with PostgreSQL type OIDs, and
 PostgreSQL error responses with SQLSTATE codes.
 
@@ -48,9 +48,10 @@ import struct
 
 from ..engine import LeaseError, WriteConflict
 from ..writer import WalSnapshotStale
-from . import (Backend, ConnectionState, InsufficientPrivilege, Result,
-               ServeError, UnknownDatabase, UnsupportedStatement,
-               first_keyword, parse_copy_from_stdin, parse_copy_to_stdout)
+from . import (Backend, BadCopyFormat, ConnectionState,
+               InsufficientPrivilege, Result, ServeError, UnknownDatabase,
+               UnsupportedStatement, first_keyword, parse_copy_from_stdin,
+               parse_copy_to_stdout)
 from .codecs import OID_UUID, SPECIAL_CODECS
 from .scram import MECHANISM as SCRAM_MECHANISM
 from .scram import ScramError, ScramServerSession
@@ -348,6 +349,71 @@ def _resolve_oids(columns: list[str], rows: list[tuple],
         declared = col_oids[i] if i < len(col_oids) else None
         out.append(declared if declared is not None else inferred[i])
     return out
+
+
+# PostgreSQL binary COPY format signature (also used to encode COPY TO).
+_COPY_BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
+
+# OIDs whose binary wire decoding is well-defined here (decode_param with
+# fmt=1 + the codecs registry). date/timestamp/timestamptz are excluded:
+# their real binary form (int32 days / int64 microseconds) is not what
+# decode_param produces, and silently misdecoding them would corrupt data.
+# jsonb (version byte prefix) and numeric (complex binary form) likewise.
+_BINARY_COPY_OIDS = frozenset({
+    OID_BOOL, OID_BYTEA, OID_INT2, OID_INT4, OID_INT8, OID_TEXT,
+    OID_FLOAT4, OID_FLOAT8, OID_VARCHAR, OID_UUID})
+
+
+def parse_copy_binary(data: bytes, oids: list[int]) -> list[tuple]:
+    """Decode PostgreSQL binary-format COPY data into Python rows.
+
+    Layout: signature, int32 flags, then per row an int16 field count
+    (-1 trailer), and per field an int32 length (-1 NULL) + raw bytes in
+    the type's binary wire format. This is what DuckDB's postgres writer
+    sends for COPY ... FROM STDIN (FORMAT BINARY). Column OIDs come from
+    the backend's catalog mapping (Backend.copy_column_oids).
+    """
+    if not data.startswith(_COPY_BINARY_SIGNATURE):
+        raise BadCopyFormat("invalid binary COPY data: bad signature")
+    pos = len(_COPY_BINARY_SIGNATURE)
+    ncols = len(oids)
+    rows: list[tuple] = []
+    try:
+        (flags,) = struct.unpack("!I", data[pos:pos + 4])
+        pos += 4
+        if flags & 0x00010000:
+            raise UnsupportedStatement(
+                "binary COPY with OIDs is not supported")
+        (extlen,) = struct.unpack("!I", data[pos:pos + 4])
+        pos += 4 + extlen  # skip the (usually empty) extensions area
+        while True:
+            (nfields,) = struct.unpack("!h", data[pos:pos + 2])
+            pos += 2
+            if nfields == -1:
+                break  # trailer
+            if nfields != ncols:
+                raise BadCopyFormat(
+                    f"COPY row has {nfields} fields, expected {ncols}")
+            row: list = []
+            for i in range(nfields):
+                (ln,) = struct.unpack("!i", data[pos:pos + 4])
+                pos += 4
+                if ln == -1:
+                    row.append(None)
+                    continue
+                raw = data[pos:pos + ln]
+                pos += ln
+                oid = oids[i]
+                if oid not in _BINARY_COPY_OIDS:
+                    raise UnsupportedStatement(
+                        f"binary COPY for type OID {oid} is not supported "
+                        f"yet (column {i + 1})")
+                row.append(decode_param(raw, 1, oid))
+            rows.append(tuple(row))
+    except struct.error:
+        raise BadCopyFormat(
+            "invalid binary COPY data: truncated") from None
+    return rows
 
 
 class PGHandler:
@@ -799,9 +865,9 @@ class PGHandler:
 
     # -- COPY FROM STDIN ------------------------------------------------------------
 
-    def _send_copy_in_response(self, ncols: int) -> None:
-        payload = struct.pack("!Bh", 0, ncols)  # overall format: text
-        payload += b"".join(struct.pack("!h", 0) for _ in range(ncols))
+    def _send_copy_in_response(self, ncols: int, fmt_code: int = 0) -> None:
+        payload = struct.pack("!Bh", fmt_code, ncols)  # overall format
+        payload += b"".join(struct.pack("!h", fmt_code) for _ in range(ncols))
         self._send(b"G", payload)  # CopyInResponse
 
     def _read_copy_data(self) -> tuple[bytes, str | None]:
@@ -835,7 +901,18 @@ class PGHandler:
             if mtype == b"X":
                 raise EOFError
 
-    def _copy_simple(self, table: str, cols: list[str] | None) -> None:
+    def _execute_copy_data(self, table: str, columns: list[str],
+                           data: bytes, fmt: str) -> int:
+        """Run collected COPY data on the backend; returns the row count."""
+        if fmt == "binary":
+            oids = self.backend.copy_column_oids(self.state, table, columns)
+            rows = parse_copy_binary(data, oids)
+            return self.backend.insert_copy_rows(
+                self.state, table, columns, rows)
+        return self.backend.execute_copy(self.state, table, columns, data)
+
+    def _copy_simple(self, table: str, cols: list[str] | None,
+                     fmt: str) -> None:
         """COPY FROM STDIN over the simple query protocol."""
         try:
             columns = self.backend.copy_columns(self.state, table, cols)
@@ -844,14 +921,15 @@ class PGHandler:
             self._error(code, message)
             self._ready()
             return
-        self._send_copy_in_response(len(columns))
+        self._send_copy_in_response(len(columns),
+                                    1 if fmt == "binary" else 0)
         data, fail_msg = self._read_copy_data()
         if fail_msg is not None:
             self._error("57014", fail_msg or "COPY failed by client")
             self._ready()
             return
         try:
-            n = self.backend.execute_copy(self.state, table, columns, data)
+            n = self._execute_copy_data(table, columns, data, fmt)
         except Exception as exc:
             code, message = _pg_error(exc)
             self._error(code, message)
@@ -862,7 +940,8 @@ class PGHandler:
         self._send_str(b"C", f"COPY {n}")
         self._ready()
 
-    def _copy_extended(self, table: str, cols: list[str] | None) -> None:
+    def _copy_extended(self, table: str, cols: list[str] | None,
+                       fmt: str) -> None:
         """COPY FROM STDIN over the extended protocol (Execute of COPY)."""
         try:
             columns = self.backend.copy_columns(self.state, table, cols)
@@ -871,14 +950,15 @@ class PGHandler:
             self._error(code, message)
             self._skip_to_sync_and_ready()
             return
-        self._send_copy_in_response(len(columns))
+        self._send_copy_in_response(len(columns),
+                                    1 if fmt == "binary" else 0)
         data, fail_msg = self._read_copy_data()
         if fail_msg is not None:
             self._error("57014", fail_msg or "COPY failed by client")
             self._skip_to_sync_and_ready()
             return
         try:
-            n = self.backend.execute_copy(self.state, table, columns, data)
+            n = self._execute_copy_data(table, columns, data, fmt)
         except Exception as exc:
             code, message = _pg_error(exc)
             self._error(code, message)
@@ -890,8 +970,6 @@ class PGHandler:
         # back to the message loop; the client's Sync gets ReadyForQuery
 
     # -- COPY TO STDOUT ------------------------------------------------------------
-
-    _COPY_BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
 
     def _copy_to_simple(self, query: str, fmt: str) -> None:
         """COPY (query) TO STDOUT over the simple query protocol.
@@ -925,7 +1003,7 @@ class PGHandler:
 
     def _encode_binary_copy(self, rows: list[tuple], oids: list[int]) -> bytes:
         """PostgreSQL binary COPY format: signature, flags, rows, trailer."""
-        out = [self._COPY_BINARY_SIGNATURE, struct.pack("!II", 0, 0)]
+        out = [_COPY_BINARY_SIGNATURE, struct.pack("!II", 0, 0)]
         for row in rows:
             out.append(struct.pack("!h", len(row)))
             for i, value in enumerate(row):

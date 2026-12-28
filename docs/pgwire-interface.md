@@ -274,8 +274,13 @@ Legacy modes are kept for tools integration; SCRAM-SHA-256 is the real mode.
   what psycopg3 uses by default — with `$n` parameters translated
   quote-aware to `?` placeholders, text and binary parameter formats,
   named prepared statements and portals.
-- `COPY table [(cols)] FROM STDIN` over both simple and extended protocols
-  (text format, `\N` nulls, backslash escapes).
+- `COPY table [(cols)] FROM STDIN` over both simple and extended protocols,
+  in text format (`\N` nulls, backslash escapes) and the PostgreSQL binary
+  format (`FORMAT BINARY` — what DuckDB's postgres writer sends; column
+  types decode per the catalog's declared-type OIDs, gated to the OIDs
+  whose binary form is well-defined: bool, bytea, int2/4/8, float4/8,
+  text/varchar, uuid). Quoted and `"public"`-qualified identifiers are
+  accepted.
 - `COPY (query) | table TO STDOUT` in text format and the PostgreSQL
   binary format — DuckDB's postgres extension reads all result data this
   way.

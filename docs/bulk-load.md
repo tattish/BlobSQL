@@ -4,9 +4,11 @@ Status: **partially implemented**. Part 2's Delta path is implemented
 (`DeltaImporter` / `blobsql import-delta`, one table at a time, with
 Snappy decoding via our own `snappy.py`); Part 1 (streaming COPY,
 PRAGMA relaxation, parallel upload) and the Iceberg path remain design.
-Baseline measurements were taken on the pre-import code (fs:// backend,
-pgwire COPY, ~90-byte 4-column rows); the fast paths below are proposals
-with a benchmark plan, not measured results yet.
+The DuckDB-over-pgwire loader path is implemented and measured (see
+"DuckDB as a bulk loader" below). Baseline measurements were taken on
+the pre-import code (fs:// backend, pgwire COPY, ~90-byte 4-column
+rows); the fast paths below are proposals with a benchmark plan, not
+measured results yet.
 
 ## Goals
 
@@ -48,6 +50,54 @@ Findings:
    append; measured somewhat slower than Phase 1 for single big COPYs on
    local disk, but avoids lease waits and manifest-CAS serialization on
    real stores.
+
+## DuckDB as a bulk loader (measured)
+
+DuckDB's postgres extension can `ATTACH` a blobsql database and load a
+Parquet file (or any DuckDB-readable source, including Delta via its
+delta extension) straight into a table:
+
+```sql
+ATTACH 'dbname=testdb host=127.0.0.1 port=5432 user=test' AS bq (TYPE postgres);
+INSERT INTO bq.loadtest SELECT * FROM read_parquet('src.parquet');
+```
+
+How it works on the wire (verified by packet capture): DuckDB wraps the
+INSERT in `BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ`, then sends
+`COPY "public"."loadtest" ("id", ...) FROM STDIN (FORMAT BINARY)` —
+quoted, schema-qualified identifiers and the PostgreSQL **binary** COPY
+format — then COMMIT. One INSERT = one blobsql write session = one
+atomic manifest commit, with the lease held (fenced) for the whole load.
+
+Server support this required (now implemented):
+
+- COPY parsing accepts quoted and `"public"`-qualified identifiers
+  (DuckDB always sends `"public"."table"`).
+- `COPY ... FROM STDIN (FORMAT BINARY)`: CopyInResponse advertises
+  binary, and the binary row stream decodes per the catalog's
+  declared-type OIDs, gated to the OIDs whose binary form is
+  well-defined (bool, bytea, int2/4/8, float4/8, text/varchar, uuid);
+  date/timestamp/numeric columns are refused loudly (0A000) rather than
+  silently misdecoded.
+
+Measured (fs:// backend, default 4 MiB blocks, 100k rows, id BIGINT /
+name VARCHAR / score DOUBLE, source Parquet written by DuckDB itself):
+
+| Scenario | Throughput |
+|---|---|
+| DuckDB autocommit `INSERT INTO bq.t SELECT * FROM read_parquet(...)` | 121k rows/s |
+| DuckDB explicit BEGIN/COMMIT around the same INSERT | 117k rows/s |
+| Direct wire COPY of the same rows (text, baseline) | 120k rows/s |
+
+DuckDB-over-pgwire runs at parity with the raw wire COPY ceiling — the
+protocol is not the bottleneck; per-session commit cost and block upload
+are (see Part 1). With 4 KiB blocks the same load drops to ~12k rows/s,
+confirming block count, not row count, drives per-load overhead.
+
+Caveats: type fidelity is gated on the wire-safe OID set (date/timestamp
+fall back to value inference on results); binary COPY input for those
+types is refused until their codecs land. DuckDB reads results back via
+`COPY ... TO STDOUT (FORMAT BINARY)`, which is supported.
 
 ## Part 1 — wire-path fast fixes (COPY streaming + engine overhead)
 

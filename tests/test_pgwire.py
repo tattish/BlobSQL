@@ -525,6 +525,147 @@ def test_copy_extended(served):
         client.close()
 
 
+def test_copy_quoted_qualified_names(served):
+    """DuckDB's postgres writer sends COPY "public"."t" ("a", ...) FROM
+    STDIN; quoted and schema-qualified names must parse correctly."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query('CREATE TABLE "c4" (a INTEGER, b TEXT)')
+        _cols, _rows, tag = client.copy_simple(
+            'COPY "public"."c4" ("a", "b") FROM STDIN', b"1\tone\n")
+        assert tag == "COPY 1"
+        columns, rows, _tag = client.query('SELECT a, b FROM "c4"')
+        assert decode_rows(columns, rows) == [[1, "one"]]
+        # COPY TO with a quoted qualified table name
+        fmt, ncols, data, tag = client.copy_to('COPY "public"."c4" TO STDOUT')
+        assert fmt == 0 and ncols == 2 and tag == "COPY 1"
+        assert data == b"1\tone\n"
+        # a non-public schema is still refused
+        with pytest.raises(PgError) as err:
+            client.copy_simple('COPY "other"."c4" FROM STDIN', b"1\n")
+        assert "schema-qualified COPY" in err.value.message
+    finally:
+        client.close()
+
+
+def _binary_copy_payload(rows):
+    """Hand-built PostgreSQL binary COPY data (spec-level encoder):
+    signature, flags, per-row int16 field count, per-field int32 length
+    + big-endian value, int16 -1 trailer. Ints encode as int8, floats as
+    float8, bools as 1 byte, bytes raw, strings utf-8."""
+    out = [b"PGCOPY\n\xff\r\n\x00", struct.pack("!II", 0, 0)]
+    for row in rows:
+        out.append(struct.pack("!h", len(row)))
+        for value in row:
+            if value is None:
+                out.append(struct.pack("!i", -1))
+            elif isinstance(value, bool):
+                out.append(struct.pack("!i", 1)
+                           + (b"\x01" if value else b"\x00"))
+            elif isinstance(value, int):
+                out.append(struct.pack("!i", 8) + struct.pack("!q", value))
+            elif isinstance(value, float):
+                out.append(struct.pack("!i", 8) + struct.pack("!d", value))
+            elif isinstance(value, bytes):
+                out.append(struct.pack("!i", len(value)) + value)
+            else:
+                b = str(value).encode()
+                out.append(struct.pack("!i", len(b)) + b)
+    out.append(struct.pack("!h", -1))
+    return b"".join(out)
+
+
+def test_copy_binary_from_stdin(served):
+    """Binary-format COPY FROM STDIN (what DuckDB's postgres writer
+    sends): CopyInResponse advertises binary, values decode per the
+    catalog's column types."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query('CREATE TABLE cb (id BIGINT, name TEXT, score DOUBLE, '
+                     'flag BOOLEAN, blob BLOB)')
+        payload = _binary_copy_payload([
+            (1, "one", 1.5, True, b"\x01\x02"),
+            (2, None, -2.25, False, None),
+        ])
+        client._send_msg(
+            b"Q",
+            b'COPY "public"."cb" ("id", "name", "score", "flag", "blob") '
+            b"FROM STDIN (FORMAT BINARY)\x00")
+        mtype, g = client._read_message()
+        assert mtype == b"G", mtype
+        overall, ncols = struct.unpack("!Bh", g[:3])
+        assert overall == 1 and ncols == 5  # binary advertised
+        fmts = struct.unpack(f"!{ncols}h", g[3:3 + 2 * ncols])
+        assert fmts == (1,) * ncols
+        client._send_msg(b"d", payload)
+        client._send_msg(b"c", b"")
+        _cols, _rows, tag = client._collect_until_ready()
+        assert tag == "COPY 2"
+        columns, rows, _tag = client.query(
+            "SELECT id, name, score, flag, blob FROM cb ORDER BY id")
+        assert decode_rows(columns, rows) == [
+            [1, "one", 1.5, "t", b"\x01\x02"],
+            [2, None, -2.25, "f", None],
+        ]
+    finally:
+        client.close()
+
+
+def test_copy_binary_roundtrip(served):
+    """COPY TO STDOUT (FORMAT BINARY) output feeds back into COPY FROM
+    STDIN (FORMAT BINARY) on another table."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("CREATE TABLE cb2 (id BIGINT, name TEXT, score DOUBLE)")
+        client.query("INSERT INTO cb2 VALUES (1, 'one', 1.5), (2, 'two', 2.5)")
+        fmt, ncols, data, tag = client.copy_to(
+            "COPY (SELECT id, name, score FROM cb2 ORDER BY id) "
+            "TO STDOUT (FORMAT BINARY)")
+        assert fmt == 1 and tag == "COPY 2"
+        client.query("CREATE TABLE cb3 (id BIGINT, name TEXT, score DOUBLE)")
+        _c2, _r2, tag2 = client.copy_simple(
+            "COPY cb3 (id, name, score) FROM STDIN (FORMAT BINARY)", data)
+        assert tag2 == "COPY 2"
+        columns, rows, _tag = client.query(
+            "SELECT id, name, score FROM cb3 ORDER BY id")
+        assert decode_rows(columns, rows) == [[1, "one", 1.5], [2, "two", 2.5]]
+    finally:
+        client.close()
+
+
+def test_copy_binary_bad_signature(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("CREATE TABLE cb4 (id BIGINT)")
+        with pytest.raises(PgError) as err:
+            client.copy_simple(
+                "COPY cb4 (id) FROM STDIN (FORMAT BINARY)", b"not binary")
+        assert err.value.code == "22P04"
+    finally:
+        client.close()
+
+
+def test_copy_binary_unsupported_type(served):
+    """date/timestamp columns have no well-defined binary decode here;
+    refuse loudly instead of silently misdecoding."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("CREATE TABLE cb5 (ts TIMESTAMP)")
+        payload = _binary_copy_payload([(0,)])  # int64 microseconds
+        with pytest.raises(PgError) as err:
+            client.copy_simple(
+                "COPY cb5 (ts) FROM STDIN (FORMAT BINARY)", payload)
+        assert err.value.code == "0A000"
+        assert "binary COPY" in err.value.message
+    finally:
+        client.close()
+
+
 def test_copy_inside_transaction(served):
     """COPY on the transaction's working copy; COMMIT makes it visible."""
     _c, port, _snap = served
