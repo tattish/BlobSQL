@@ -12,13 +12,29 @@ The core is dialect-agnostic so further frontends (MongoDB wire protocol,
 ...) can be added without touching the execution engine:
 
 * :class:`Backend` maps a client-visible database name to a blobsql
-  database, holds the auth configuration, and executes SQL through the
-  existing reader/writer paths. Every frontend shares one Backend.
+  database (through an :class:`InstanceRouter`), holds the auth
+  configuration, and executes SQL through the existing reader/writer
+  paths. Every frontend shares one Backend.
 * :class:`ConnectionState` is the per-connection transaction context
   shared by the simple and extended protocol paths.
 * :class:`Server` is a generic threaded TCP server. A frontend only
   supplies a handler class ``handler(sock, backend)`` with a ``run()``
   method implementing its handshake and message loop.
+
+Routing topologies (lakebase model: an instance is its own container,
+a branch is a database within the instance container):
+
+* single-container mode (legacy): one container; the client-visible
+  database name is the blobsql database name inside it.
+* instance mode: ``instance`` routes to the container's ``main``
+  database and ``instance/branch`` to the ``branch`` database. Branches
+  are forked with :meth:`Container.copy_database` (copy-on-write, blocks
+  shared within the container); there is no cross-instance branching.
+
+Auth modes: trust, cleartext password, MD5, and SCRAM-SHA-256. The user
+configuration is ephemeral startup config injected by the operator (the
+control plane) - the server holds no authoritative state, so it can be
+killed and relaunched with the same config at any moment.
 
 Current frontends:
 
@@ -29,6 +45,7 @@ Current frontends:
 from __future__ import annotations
 
 import hmac
+import os
 import re
 import socket
 import sqlite3
@@ -36,9 +53,11 @@ import threading
 import traceback
 from dataclasses import dataclass, field
 
-from ..engine import Container
+from ..backends import StorageError, store_from_uri
+from ..engine import Container, ManifestError, open_container
 from ..reader import Reader
 from ..writer import WriteSession
+from .scram import ScramVerifier, parse_verifier, verifier_from_password
 
 # Statements whose first keyword is one of these run on the read path (no
 # lease, snapshot cache). Everything else runs on the write path. WITH is
@@ -94,6 +113,12 @@ class UndefinedTable(ServeError):
 
 class BadCopyFormat(ServeError):
     sqlstate = "22P04"
+
+
+class InsufficientPrivilege(ServeError):
+    """CONNECT grant denial (authorize hook)."""
+
+    sqlstate = "42501"
 
 
 @dataclass
@@ -388,17 +413,220 @@ def rewrite_sql(sql: str) -> str:
     return rewrite_alias_keywords(sql)
 
 
+@dataclass
+class ResolvedDatabase:
+    """A client-visible database name resolved to a blobsql database.
+
+    container: the blobsql container (a lakebase instance in instance mode).
+    db_name: the blobsql database name inside the container.
+    wire_name: the client-visible name (startup packet ``database``).
+    scope: stable per-instance key; the Backend uses it for per-instance
+    snapshot subdirectories (empty in single-container mode).
+    """
+
+    container: Container
+    db_name: str
+    wire_name: str
+    scope: str
+
+
+_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+class InstanceRouter:
+    """Maps a client-visible database name to a blobsql (container, database).
+
+    See the module docstring for the two topologies. Routers refresh the
+    container manifest on resolve, so databases created after the server
+    started (e.g. new branches) are connectable immediately.
+    """
+
+    def resolve(self, wire_name: str) -> ResolvedDatabase:
+        raise NotImplementedError
+
+    def wire_names(self, container: Container) -> list[str]:
+        """All client-visible names of the databases in ``container``."""
+        raise NotImplementedError
+
+    def list_visible(self) -> list[str]:
+        """Names for the startup banner."""
+        raise NotImplementedError
+
+
+class SingleContainerRouter(InstanceRouter):
+    """Legacy mode: one container; the PG database name is the blobsql
+    database name inside it."""
+
+    def __init__(self, container: Container):
+        if container.cache is None:
+            raise ValueError(
+                "serve Backend requires a Container with a block cache")
+        self.container = container
+
+    def resolve(self, wire_name: str) -> ResolvedDatabase:
+        self.container.refresh_if_changed()
+        if wire_name not in self.container.list_databases():
+            raise UnknownDatabase(f'database "{wire_name}" does not exist')
+        return ResolvedDatabase(self.container, wire_name, wire_name, "")
+
+    def wire_names(self, container: Container) -> list[str]:
+        self.container.refresh_if_changed()
+        return self.container.list_databases()
+
+    def list_visible(self) -> list[str]:
+        return self.container.list_databases()
+
+
+class InstanceMapRouter(InstanceRouter):
+    """Instance mode with an explicit map of instance name -> Container.
+
+    ``instance`` routes to the container's ``default_db`` database and
+    ``instance/branch`` to the ``branch`` database (branches are databases
+    within the instance container, forked with copy_database).
+    """
+
+    def __init__(self, instances: dict[str, Container],
+                 default_db: str = "main"):
+        if not instances:
+            raise ValueError("instance mode requires at least one instance")
+        for name, container in instances.items():
+            if not _NAME_RE.match(name):
+                raise ValueError(f"invalid instance name: {name!r}")
+            if container.cache is None:
+                raise ValueError(f"instance {name!r} requires a Container "
+                                 "with a block cache")
+        self.instances = dict(instances)
+        self.default_db = default_db
+        self._names = {id(c): n for n, c in self.instances.items()}
+
+    def _split(self, wire_name: str) -> tuple[str, str]:
+        instance, _, branch = wire_name.partition("/")
+        if (not _NAME_RE.match(instance)
+                or (branch and not _NAME_RE.match(branch))):
+            raise UnknownDatabase(f'database "{wire_name}" does not exist')
+        return instance, branch or self.default_db
+
+    def resolve(self, wire_name: str) -> ResolvedDatabase:
+        instance, db_name = self._split(wire_name)
+        container = self.instances.get(instance)
+        if container is None:
+            raise UnknownDatabase(f'database "{wire_name}" does not exist')
+        container.refresh_if_changed()
+        if db_name not in container.list_databases():
+            raise UnknownDatabase(f'database "{wire_name}" does not exist')
+        return ResolvedDatabase(container, db_name, wire_name, instance)
+
+    def wire_names(self, container: Container) -> list[str]:
+        instance = self._names.get(id(container))
+        container.refresh_if_changed()
+        if instance is None:
+            return sorted(container.list_databases())
+        return sorted(
+            instance if db == self.default_db else f"{instance}/{db}"
+            for db in container.list_databases())
+
+    def list_visible(self) -> list[str]:
+        return sorted(self.instances)
+
+
+class RootPrefixRouter(InstanceMapRouter):
+    """Instance mode with a store root URI: instance containers are opened
+    lazily at ``<root>/<instance>``. Currently fs:// roots only (one
+    directory per instance); other backends use the explicit instances map.
+    """
+
+    def __init__(self, root_uri: str, cache_root: str,
+                 default_db: str = "main"):
+        if not root_uri.startswith("fs://"):
+            raise ValueError(
+                "store-root currently supports fs:// roots only; use the "
+                "instances map for other backends")
+        if not cache_root:
+            raise ValueError("instance mode requires a cache root directory")
+        self.root_uri = root_uri.rstrip("/")
+        self.cache_root = cache_root
+        self.default_db = default_db
+        self.instances: dict[str, Container] = {}
+        self._names: dict[int, str] = {}
+        self._lock = threading.Lock()
+
+    def _container_for(self, instance: str) -> Container | None:
+        with self._lock:
+            container = self.instances.get(instance)
+            if container is None:
+                try:
+                    store = store_from_uri(f"{self.root_uri}/{instance}")
+                    container = open_container(
+                        store,
+                        cache_dir=os.path.join(self.cache_root, instance),
+                        name=instance)
+                    container.refresh_if_changed()  # ManifestError if absent
+                except (StorageError, ManifestError):
+                    return None
+                self.instances[instance] = container
+                self._names[id(container)] = instance
+            return container
+
+    def resolve(self, wire_name: str) -> ResolvedDatabase:
+        instance, db_name = self._split(wire_name)
+        container = self._container_for(instance)
+        if container is None:
+            raise UnknownDatabase(f'database "{wire_name}" does not exist')
+        container.refresh_if_changed()
+        if db_name not in container.list_databases():
+            raise UnknownDatabase(f'database "{wire_name}" does not exist')
+        return ResolvedDatabase(container, db_name, wire_name, instance)
+
+    def list_visible(self) -> list[str]:
+        return [f"{self.root_uri}/*"]
+
+
+@dataclass
+class UserEntry:
+    """One entry of the ephemeral, startup-injected user configuration.
+
+    password: plaintext password (SCRAM verifiers are computed from it on
+    the fly; cleartext/MD5 modes compare it directly).
+    verifier: precomputed PostgreSQL-format SCRAM verifier (alternative to
+    ``password`` for scram auth).
+    databases: None = CONNECT grant on every database (the default);
+    otherwise the list of client-visible database names the user may
+    connect to.
+    """
+
+    password: str | None = None
+    verifier: str | None = None
+    databases: list[str] | None = None
+
+
+def _user_entry(value) -> UserEntry:
+    if isinstance(value, UserEntry):
+        return value
+    if isinstance(value, str):
+        return UserEntry(password=value)
+    if isinstance(value, dict):
+        return UserEntry(password=value.get("password"),
+                         verifier=value.get("verifier"),
+                         databases=value.get("databases"))
+    raise ValueError(f"invalid user entry: {value!r}")
+
+
 class ConnectionState:
     """Per-connection state shared by the simple and extended protocol paths.
 
-    Holds the explicit transaction (if any): one WriteSession whose lease
-    is held for the whole BEGIN..COMMIT span, plus its working-copy
-    connection. Dropping the connection rolls the transaction back.
+    Holds the resolved database (container + blobsql database name) and the
+    explicit transaction (if any): one WriteSession whose lease is held for
+    the whole BEGIN..COMMIT span, plus its working-copy connection.
+    Dropping the connection rolls the transaction back.
     """
 
-    def __init__(self, backend: "Backend", db_name: str, user: str):
+    def __init__(self, backend: "Backend", resolved: ResolvedDatabase,
+                 user: str):
         self.backend = backend
-        self.db_name = db_name
+        self.resolved = resolved
+        self.container = resolved.container
+        self.db_name = resolved.db_name      # blobsql name (reader/writer)
+        self.wire_name = resolved.wire_name  # client-visible name (catalog)
         self.user = user
         self.tx: WriteSession | None = None
         self.tx_conn: sqlite3.Connection | None = None
@@ -423,41 +651,57 @@ class ConnectionState:
 class Backend:
     """Dialect-agnostic execution backend shared by all wire frontends.
 
-    container: an open :class:`blobsql.engine.Container`. It must have a
-    block cache (readers materialize snapshots through it).
-    snapshot_dir: directory for materialized read snapshots (shared by all
-    connections; snapshot files are content-addressed by version).
-    auth: "trust" (no password), "password" (cleartext) or "md5".
-    users: mapping of user name -> password for password/md5 auth.
+    Routing: either a single ``container`` (legacy mode: the client-visible
+    database name is the blobsql database name inside it) or a ``router``
+    (instance mode: each lakebase instance is its own container,
+    ``instance`` -> its ``main`` database, ``instance/branch`` -> the
+    ``branch`` database). ``snapshot_dir`` is the root for materialized
+    read snapshots; instance mode adds a per-instance subdirectory
+    (snapshot files are named by database name and version, so instances
+    must not share one directory).
+    auth: "trust" (no password), "password" (cleartext), "md5" or "scram"
+    (SCRAM-SHA-256). users: mapping of user name -> password string,
+    UserEntry, or dict (password / verifier / databases). The user
+    configuration is ephemeral startup config injected by the operator
+    (the control plane); the server holds no authoritative state.
     default_password: password accepted for any user not in ``users``
     (used when the operator configures one shared password).
     """
 
-    def __init__(self, container: Container, snapshot_dir: str,
-                 auth: str = "trust", users: dict[str, str] | None = None,
-                 default_password: str | None = None):
-        if container.cache is None:
-            raise ValueError("serve Backend requires a Container with a block cache")
-        if auth not in ("trust", "password", "md5"):
+    def __init__(self, container: Container | None = None,
+                 snapshot_dir: str = "", auth: str = "trust",
+                 users: dict | None = None,
+                 default_password: str | None = None,
+                 router: InstanceRouter | None = None):
+        if router is None:
+            if container is None:
+                raise ValueError(
+                    "serve Backend requires a container or a router")
+            router = SingleContainerRouter(container)
+        if auth not in ("trust", "password", "md5", "scram"):
             raise ValueError(f"unknown auth mode: {auth!r}")
-        self.container = container
+        self.router = router
         self.snapshot_dir = snapshot_dir
         self.auth = auth
-        self.users = users or {}
+        self.users = {name: _user_entry(u)
+                      for name, u in (users or {}).items()}
         self.default_password = default_password
 
-    # -- identity / catalog ----------------------------------------------------
+    # -- identity / catalog / auth ------------------------------------------
+
+    def resolve(self, wire_name: str) -> ResolvedDatabase:
+        return self.router.resolve(wire_name)
 
     def list_databases(self) -> list[str]:
-        return self.container.list_databases()
-
-    def has_database(self, name: str) -> bool:
-        return name in self.container.list_databases()
+        """Client-visible names for the startup banner (database names in
+        single-container mode, instance names in instance mode)."""
+        return self.router.list_visible()
 
     def password_for(self, user: str) -> str | None:
         """Stored password for a user (None if unknown and no default)."""
-        if user in self.users:
-            return self.users[user]
+        entry = self.users.get(user)
+        if entry is not None and entry.password is not None:
+            return entry.password
         return self.default_password
 
     def check_password(self, user: str, password: str) -> bool:
@@ -468,20 +712,45 @@ class Backend:
             return False
         return hmac.compare_digest(expected, password)
 
+    def scram_verifier(self, user: str) -> ScramVerifier | None:
+        """Verifier for a SCRAM exchange. None means an unknown user: the
+        handler runs a mock exchange that fails at the proof check."""
+        entry = self.users.get(user)
+        if entry is not None and entry.verifier:
+            return parse_verifier(entry.verifier)
+        password = self.password_for(user)
+        if password is None:
+            return None
+        return verifier_from_password(password)
+
+    def authorize(self, user: str, database: str) -> None:
+        """CONNECT grant check: default allow; a user entry with a
+        ``databases`` list is restricted to those client-visible names."""
+        entry = self.users.get(user)
+        if (entry is not None and entry.databases is not None
+                and database not in entry.databases):
+            raise InsufficientPrivilege(
+                f'permission denied for database "{database}"')
+
+    def _snapdir(self, state: "ConnectionState") -> str:
+        scope = state.resolved.scope
+        return (os.path.join(self.snapshot_dir, scope)
+                if scope else self.snapshot_dir)
+
     # -- transactions ------------------------------------------------------------
 
     def begin_tx(self, state: ConnectionState) -> None:
         if state.in_tx:
             raise DuplicateTransaction(
                 "there is already a transaction in progress")
-        session = WriteSession(self.container, state.db_name,
+        session = WriteSession(state.container, state.db_name,
                                owner=state.user or None,
                                consistency="strong",
                                lease_ttl=TX_LEASE_TTL)
         session.__enter__()
         state.tx = session
         state.tx_conn = session.connect()
-        self._prepare_conn(state.tx_conn, state.db_name)
+        self._prepare_conn(state.tx_conn, state.wire_name)
         state.tx_failed = False
 
     def commit_tx(self, state: ConnectionState) -> str:
@@ -546,7 +815,7 @@ class Backend:
         transaction-control keywords (or inside an explicit transaction)
         statements are dispatched one by one.
         """
-        self._check_database(state.db_name)
+        self._check_database(state)
         statements = split_statements(sql)
         if not statements:
             return []
@@ -576,7 +845,7 @@ class Backend:
         with the placeholders. Autocommit unless an explicit transaction is
         open on the connection.
         """
-        self._check_database(state.db_name)
+        self._check_database(state)
         keyword = first_keyword(sql)
         words = lead_words(sql, 2)
         return [self._dispatch(state, sql, keyword, words, params)]
@@ -593,17 +862,17 @@ class Backend:
         if first_keyword(sql) not in READ_KEYWORDS:
             return None
         if state.in_tx:
-            self._prepare_catalog(state.tx_conn, sql, state.db_name)
+            self._prepare_catalog(state.tx_conn, sql, state)
             cur = state.tx_conn.execute(rewrite_sql(sql),
                                         params or ())
             rows = cur.fetchmany(8)
             cols = [d[0] for d in cur.description] if cur.description else []
             return cols, rows
-        reader = Reader(self.container, state.db_name, self.snapshot_dir)
+        reader = Reader(state.container, state.db_name, self._snapdir(state))
         conn = reader.connect()
-        self._prepare_conn(conn, state.db_name)
+        self._prepare_conn(conn, state.wire_name)
         try:
-            self._prepare_catalog(conn, sql, state.db_name)
+            self._prepare_catalog(conn, sql, state)
             cur = conn.execute(rewrite_sql(sql), params or ())
             rows = cur.fetchmany(8)
             cols = [d[0] for d in cur.description] if cur.description else []
@@ -611,14 +880,16 @@ class Backend:
         finally:
             conn.close()
 
-    def _check_database(self, db_name: str) -> None:
-        if not self.has_database(db_name):
-            raise UnknownDatabase(f'database "{db_name}" does not exist')
+    def _check_database(self, state: ConnectionState) -> None:
+        if state.db_name not in state.container.list_databases():
+            raise UnknownDatabase(
+                f'database "{state.wire_name}" does not exist')
 
-    def _prepare_conn(self, conn: sqlite3.Connection, db_name: str) -> None:
+    def _prepare_conn(self, conn: sqlite3.Connection,
+                      display_name: str) -> None:
         """Register PostgreSQL-compatible scalar functions on a connection."""
         conn.create_function("version", 0, lambda: "PostgreSQL 16.0 (blobsql)")
-        conn.create_function("current_database", 0, lambda: db_name)
+        conn.create_function("current_database", 0, lambda: display_name)
         conn.create_function("current_setting", 1, _current_setting)
         conn.create_function("pg_encoding_to_char", 1, lambda _e: "UTF8")
         conn.create_function("to_regclass", 1,
@@ -637,9 +908,9 @@ class Backend:
         quote_ident(table)
         if state.in_tx:
             return self._table_columns(state.tx_conn, table)
-        reader = Reader(self.container, state.db_name, self.snapshot_dir)
+        reader = Reader(state.container, state.db_name, self._snapdir(state))
         conn = reader.connect()
-        self._prepare_conn(conn, state.db_name)
+        self._prepare_conn(conn, state.wire_name)
         try:
             return self._table_columns(conn, table)
         finally:
@@ -668,11 +939,11 @@ class Backend:
         if state.in_tx:
             self._insert_rows(state.tx_conn, table, columns, rows)
             return len(rows)
-        with WriteSession(self.container, state.db_name,
+        with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
                           consistency="strong") as session:
             conn = session.connect()
-            self._prepare_conn(conn, state.db_name)
+            self._prepare_conn(conn, state.wire_name)
             try:
                 self._insert_rows(conn, table, columns, rows)
                 conn.commit()
@@ -733,14 +1004,15 @@ class Backend:
                    ("NUMERIC", "numeric"), ("DECIMAL", "numeric"))
 
     def _prepare_catalog(self, conn: sqlite3.Connection, sql: str,
-                         db_name: str) -> None:
+                         state: ConnectionState) -> None:
         """Build the emulated catalog databases on conn if the query
         references information_schema / pg_catalog objects."""
         if not self._CATALOG_RE.search(sql):
             return
-        self._build_catalog(conn, db_name)
+        self._build_catalog(conn, state)
 
-    def _build_catalog(self, conn: sqlite3.Connection, db_name: str) -> None:
+    def _build_catalog(self, conn: sqlite3.Connection,
+                       state: ConnectionState) -> None:
         """Attach in-memory catalog databases and fill them from sqlite_master.
 
         Reader connections are PRAGMA query_only=ON; the catalog lives in
@@ -752,12 +1024,13 @@ class Backend:
         if query_only:
             conn.execute("PRAGMA query_only=OFF")
         try:
-            self._build_catalog_inner(conn, db_name)
+            self._build_catalog_inner(conn, state)
         finally:
             if query_only:
                 conn.execute("PRAGMA query_only=ON")
 
-    def _build_catalog_inner(self, conn: sqlite3.Connection, db_name: str) -> None:
+    def _build_catalog_inner(self, conn: sqlite3.Connection,
+                             state: ConnectionState) -> None:
         for schema in ("information_schema", "pg_catalog"):
             try:
                 conn.execute(f"ATTACH ':memory:' AS {quote_ident(schema)}")
@@ -835,7 +1108,7 @@ class Backend:
             table_oid = 100 + i
             relkind = "v" if obj_type == "view" else "r"
             table_type = "VIEW" if obj_type == "view" else "BASE TABLE"
-            tables_rows.append((db_name, "public", name, table_type))
+            tables_rows.append((state.wire_name, "public", name, table_type))
             class_rows.append((table_oid, name, 1, relkind, 0))
             if obj_type == "table":
                 pg_tables_rows.append(("public", name, ""))
@@ -852,7 +1125,7 @@ class Backend:
                 typname = _decl_to_typname(col[2])
                 type_oid = self._TYPENAME_OID.get(typname, 1700)
                 columns_rows.append((
-                    db_name, "public", name, col[1], pos,
+                    state.wire_name, "public", name, col[1], pos,
                     self._TYPENAME_DATA_TYPE.get(typname, "numeric"),
                     "NO" if not_null else "YES"))
                 attribute_rows.append((
@@ -872,9 +1145,12 @@ class Backend:
         conn.executemany(
             "INSERT INTO pg_catalog.pg_namespace VALUES (?, ?)",
             [(1, "public"), (2, "pg_catalog"), (3, "information_schema")])
-        conn.execute(
-            "INSERT INTO pg_catalog.pg_database VALUES (1, ?, 'C', 'C', 6, 'c')",
-            (db_name,))
+        # pg_database lists every database of the connection's container:
+        # in instance mode these are the instance's branches (wire names).
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_database VALUES (?, ?, 'C', 'C', 6, 'c')",
+            [(i + 1, name) for i, name in
+             enumerate(self.router.wire_names(state.container))])
         conn.executemany(
             "INSERT INTO pg_catalog.pg_class VALUES (?, ?, ?, ?, ?)",
             class_rows)
@@ -927,9 +1203,9 @@ class Backend:
 
     def _execute_read(self, state: ConnectionState, statements: list[str],
                       keywords: list[str], params_list: list) -> list[Result]:
-        reader = Reader(self.container, state.db_name, self.snapshot_dir)
+        reader = Reader(state.container, state.db_name, self._snapdir(state))
         conn = reader.connect()
-        self._prepare_conn(conn, state.db_name)
+        self._prepare_conn(conn, state.wire_name)
         try:
             return [self._run_one(conn, s, kw, p, state=state)
                     for s, kw, p in zip(statements, keywords, params_list)]
@@ -941,11 +1217,11 @@ class Backend:
         # consistency="strong": a committed write is visible to a fresh
         # poll before the commit returns, so the next connection sees it
         # (read-your-writes across connections).
-        with WriteSession(self.container, state.db_name,
+        with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
                           consistency="strong") as session:
             conn = session.connect()
-            self._prepare_conn(conn, state.db_name)
+            self._prepare_conn(conn, state.wire_name)
             try:
                 results = [self._run_one(conn, s, kw, p, state=state)
                            for s, kw, p in zip(statements, keywords, params_list)]
@@ -959,7 +1235,7 @@ class Backend:
                  params: list | None = None,
                  state: ConnectionState | None = None) -> Result:
         if state is not None:
-            self._prepare_catalog(conn, stmt, state.db_name)
+            self._prepare_catalog(conn, stmt, state)
         cur = conn.execute(rewrite_sql(stmt),
                            params if params is not None else ())
         rows = cur.fetchall() if cur.description else []

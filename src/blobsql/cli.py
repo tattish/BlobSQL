@@ -29,7 +29,12 @@ def _load_config(args) -> tuple:
         with open(path, "r", encoding="utf-8") as f:
             cfg = json.load(f)
     store_uri = args.store or os.environ.get("BLOBSQL_STORE") or cfg.get("store")
+    instance_mode = (getattr(args, "cmd", None) == "serve" and (
+        getattr(args, "instances", None) or getattr(args, "store_root", None)
+        or cfg.get("instances") or cfg.get("store_root")))
     if not store_uri:
+        if instance_mode:
+            return None, cfg
         sys.exit("error: no store configured (use --store, BLOBSQL_STORE, or config file)")
     cache_dir = args.cache or os.environ.get("BLOBSQL_CACHE") or cfg.get("cache")
     stores = {"default": store_from_uri(store_uri)}
@@ -181,17 +186,38 @@ def main(argv=None) -> int:
     s.add_argument("--port", type=int, default=5432)
     s.add_argument("--protocol", choices=["pgwire"], default="pgwire",
                    help="wire protocol frontend (further dialects planned)")
-    s.add_argument("--auth", choices=["trust", "password", "md5"],
+    s.add_argument("--auth", choices=["trust", "password", "md5", "scram"],
                    default="trust")
     s.add_argument("--user", default=None,
-                   help="user name for password/md5 auth (default: any user "
-                        "name is accepted with the shared password)")
+                   help="user name for password/md5/scram auth (default: any "
+                        "user name is accepted with the shared password)")
     s.add_argument("--password", default=None,
-                   help="password for password/md5 auth "
+                   help="password for password/md5/scram auth "
                         "(or BLOBSQL_SERVE_PASSWORD)")
+    s.add_argument("--users", default=None,
+                   help="JSON file with the ephemeral user configuration "
+                        "(or BLOBSQL_SERVE_USERS, or a \"users\" key in the "
+                        "config file): {\"users\": {\"alice\": {\"password\": "
+                        "\"...\", \"databases\": [\"inst\"]}}}; values may "
+                        "also be plain password strings or {\"verifier\": "
+                        "\"SCRAM-SHA-256$...\"}")
+    s.add_argument("--instances", default=None,
+                   help="JSON file (or \"instances\" config key) mapping "
+                        "instance names to store URIs - instance mode: each "
+                        "lakebase instance is its own container; database "
+                        "'instance' routes to its main database, "
+                        "'instance/branch' to the branch database")
+    s.add_argument("--store-root", default=None,
+                   help="fs:// root URI for instance mode (or \"store_root\" "
+                        "config key); instance containers are opened lazily "
+                        "at <root>/<instance>")
+    s.add_argument("--default-db", default="main",
+                   help="blobsql database the bare instance name routes to "
+                        "in instance mode (default: main)")
     s.add_argument("--snapshots", default=None,
                    help="directory for materialized read snapshots "
-                        "(default: a fresh temp directory)")
+                        "(default: a fresh temp directory; instance mode "
+                        "adds a per-instance subdirectory)")
 
     args = p.parse_args(argv)
     container, _cfg = _load_config(args)
@@ -335,26 +361,68 @@ def main(argv=None) -> int:
         import tempfile
         import time as _time
         from .cache import BlockCache
-        from .serve import Backend, Server
+        from .serve import (Backend, InstanceMapRouter, RootPrefixRouter,
+                            Server)
         from .serve.pgwire import PGHandler
-        if container.cache is None:
-            # readers materialize snapshots through the block cache
-            container.cache = BlockCache(
-                tempfile.mkdtemp(prefix="blobsql-serve-cache-"))
-        snapdir = args.snapshots or tempfile.mkdtemp(prefix="blobsql-serve-snap-")
+
+        def _load_json_map(src, key):
+            """Load a JSON map from a file path or an inline config value."""
+            if isinstance(src, str):
+                with open(src, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                return data.get(key, data)
+            return src
+
+        # ephemeral user configuration (startup-injected; legacy
+        # --user/--password kept for tools integration)
+        users = {}
+        users_src = (args.users or os.environ.get("BLOBSQL_SERVE_USERS")
+                     or _cfg.get("users"))
+        if users_src:
+            users = dict(_load_json_map(users_src, "users"))
         password = args.password or os.environ.get("BLOBSQL_SERVE_PASSWORD")
-        users: dict[str, str] = {}
         default_password = None
-        if args.auth != "trust":
-            if not password:
-                sys.exit("error: --auth password/md5 requires --password "
-                         "(or BLOBSQL_SERVE_PASSWORD)")
+        if password:
             if args.user:
-                users = {args.user: password}
+                users[args.user] = password
             else:
                 default_password = password
-        backend = Backend(container, snapdir, auth=args.auth, users=users,
-                          default_password=default_password)
+        if args.auth != "trust" and not users and default_password is None:
+            sys.exit(f"error: --auth {args.auth} requires --users, or "
+                     "--user/--password (or BLOBSQL_SERVE_PASSWORD)")
+
+        snapdir = args.snapshots or tempfile.mkdtemp(
+            prefix="blobsql-serve-snap-")
+        instances_src = args.instances or _cfg.get("instances")
+        store_root = args.store_root or _cfg.get("store_root")
+        if container is not None and not instances_src and not store_root:
+            # legacy single-container mode
+            if container.cache is None:
+                # readers materialize snapshots through the block cache
+                container.cache = BlockCache(
+                    tempfile.mkdtemp(prefix="blobsql-serve-cache-"))
+            backend = Backend(container, snapdir, auth=args.auth, users=users,
+                              default_password=default_password)
+        else:
+            # instance mode: each lakebase instance is its own container
+            cache_root = (args.cache or _cfg.get("cache")
+                          or tempfile.mkdtemp(prefix="blobsql-serve-cache-"))
+            if store_root:
+                router = RootPrefixRouter(store_root, cache_root,
+                                          default_db=args.default_db)
+            else:
+                instances = {}
+                for name, uri in _load_json_map(instances_src,
+                                                "instances").items():
+                    store = store_from_uri(uri)
+                    instances[name] = open_container(
+                        store, cache_dir=os.path.join(cache_root, name),
+                        name=name)
+                router = InstanceMapRouter(instances,
+                                           default_db=args.default_db)
+            backend = Backend(None, snapdir, auth=args.auth, users=users,
+                              default_password=default_password,
+                              router=router)
         handler = {"pgwire": PGHandler}[args.protocol]
         server = Server(backend, handler, args.host, args.port)
         port = server.start()

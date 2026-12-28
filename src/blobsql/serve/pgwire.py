@@ -1,12 +1,16 @@
-"""PostgreSQL wire protocol v3 frontend for blobsql (phases 1-2).
+"""PostgreSQL wire protocol v3 frontend for blobsql (phases 1-3).
 
 Implements: startup packet negotiation (SSL/GSS refused, protocol 3.0),
-trust / cleartext / MD5 password authentication, the simple query protocol
-and the extended query protocol (Parse/Bind/Describe/Execute/Sync - what
+trust / cleartext / MD5 / SCRAM-SHA-256 password authentication, a
+CONNECT-grant authorize hook, database routing (single-container mode or
+instance mode: ``instance`` -> container's main database,
+``instance/branch`` -> branch database), the simple query protocol and
+the extended query protocol (Parse/Bind/Describe/Execute/Sync - what
 psycopg3 uses by default) with $n parameters, explicit transactions
 (BEGIN/COMMIT/ROLLBACK, SAVEPOINT passthrough, failed-transaction state),
-text-format results with PostgreSQL type OIDs, and PostgreSQL error
-responses with SQLSTATE codes.
+COPY FROM STDIN / COPY TO STDOUT, pg_catalog / information_schema
+emulation, text-format results with PostgreSQL type OIDs, and
+PostgreSQL error responses with SQLSTATE codes.
 
 Reads run on the blobsql read path (no lease, snapshot cache); writes run
 on the serverless write path, so durability is entirely the object store's
@@ -14,9 +18,8 @@ and this process holds no authoritative state. An explicit transaction
 holds one write session (and its lease) for the whole BEGIN..COMMIT span -
 safe in the single-writer topology this frontend targets.
 
-Not yet implemented (later phases): COPY FROM STDIN, pg_catalog /
-information_schema emulation, SCRAM-SHA-256 auth, binary result formats,
-RETURNING, schema-qualified names.
+Not yet implemented (later phases): binary result formats, RETURNING,
+schema-qualified names.
 
 Type mapping (SQLite value -> PostgreSQL OID, text format):
 int -> int8 (20), float -> float8 (701), str -> text (25),
@@ -36,9 +39,11 @@ import sqlite3
 import struct
 
 from ..engine import LeaseError, WriteConflict
-from . import (Backend, ConnectionState, Result, ServeError,
-               UnknownDatabase, UnsupportedStatement, first_keyword,
-               parse_copy_from_stdin, parse_copy_to_stdout)
+from . import (Backend, ConnectionState, InsufficientPrivilege, Result,
+               ServeError, UnknownDatabase, UnsupportedStatement,
+               first_keyword, parse_copy_from_stdin, parse_copy_to_stdout)
+from .scram import MECHANISM as SCRAM_MECHANISM
+from .scram import ScramError, ScramServerSession
 
 PROTO_V3 = 196608  # 3.0 << 16
 SSL_REQUEST = 80877103
@@ -316,6 +321,7 @@ class PGHandler:
         self.backend = backend
         self.user = ""
         self.database = ""
+        self.resolved = None
         self.state: ConnectionState | None = None
         self.prepared: dict[str, dict] = {}
         self.portals: dict[str, dict] = {}
@@ -366,7 +372,8 @@ class PGHandler:
             if params is None:
                 return  # cancel request
             self._authenticate(params)
-            self.state = ConnectionState(self.backend, self.database, self.user)
+            self.state = ConnectionState(self.backend, self.resolved,
+                                         self.user)
             self._send_startup_params()
             self._message_loop()
         except (EOFError, ConnectionResetError, BrokenPipeError, OSError):
@@ -429,10 +436,67 @@ class PGHandler:
             if not hmac.compare_digest(response, expected):
                 self._auth_failed()
             self._send(b"R", struct.pack("!I", 0))
-        if not self.backend.has_database(self.database):
-            self._error("3D000", f'database "{self.database}" does not exist',
+        elif auth == "scram":
+            self._scram_auth()
+        # CONNECT grant (default allow), then database resolution. Both
+        # failures are FATAL: the connection is not usable either way.
+        try:
+            self.backend.authorize(self.user, self.database)
+        except InsufficientPrivilege as exc:
+            self._error(exc.sqlstate, str(exc), severity="FATAL")
+            raise _Fail()
+        try:
+            self.resolved = self.backend.resolve(self.database)
+        except UnknownDatabase as exc:
+            self._error(exc.sqlstate, str(exc), severity="FATAL")
+            raise _Fail()
+
+    def _scram_auth(self) -> None:
+        """SCRAM-SHA-256 exchange (RFC 5802/7677, no channel binding)."""
+        self._send(b"R", struct.pack("!I", 10)  # AuthenticationSASL
+                   + SCRAM_MECHANISM.encode() + b"\x00\x00")
+        mtype, payload = self._read_message()
+        if mtype != b"p":
+            self._error("08004", "expected a SASL initial response",
                         severity="FATAL")
             raise _Fail()
+        mech, _, rest = payload.partition(b"\x00")
+        if mech.decode("utf-8", "replace") != SCRAM_MECHANISM:
+            self._error("0A000", f"unsupported SASL mechanism: {mech!r}",
+                        severity="FATAL")
+            raise _Fail()
+        if len(rest) < 4:
+            self._error("08004", "malformed SASL initial response",
+                        severity="FATAL")
+            raise _Fail()
+        (n,) = struct.unpack("!i", rest[:4])
+        if n < 0 or len(rest) < 4 + n:
+            self._error("08004", "malformed SASL initial response",
+                        severity="FATAL")
+            raise _Fail()
+        client_first = rest[4:4 + n].decode("utf-8", "replace")
+        # None verifier (unknown user) -> mock exchange failing at the proof
+        session = ScramServerSession(self.backend.scram_verifier(self.user))
+        try:
+            server_first = session.start(client_first)
+        except ScramError as exc:
+            self._error("28P01", str(exc), severity="FATAL")
+            raise _Fail()
+        self._send(b"R", struct.pack("!I", 11)  # AuthenticationSASLContinue
+                   + server_first.encode())
+        mtype, payload = self._read_message()
+        if mtype != b"p":
+            self._error("08004", "expected a SASL response",
+                        severity="FATAL")
+            raise _Fail()
+        client_final = payload.rstrip(b"\x00").decode("utf-8", "replace")
+        try:
+            server_final = session.finish(client_final)
+        except ScramError:
+            self._auth_failed()
+        self._send(b"R", struct.pack("!I", 12)  # AuthenticationSASLFinal
+                   + server_final.encode())
+        self._send(b"R", struct.pack("!I", 0))  # AuthenticationOk
 
     def _read_password(self) -> str:
         mtype, payload = self._read_message()

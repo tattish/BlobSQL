@@ -7,7 +7,10 @@ server are readable straight from the container (bypassing the server),
 proving the server holds no authoritative state.
 """
 
+import base64
 import hashlib
+import hmac
+import os
 import socket
 import sqlite3
 import struct
@@ -18,9 +21,12 @@ from blobsql.backends import FileSystemBackend
 from blobsql.cache import BlockCache
 from blobsql.engine import Container
 from blobsql.reader import Reader
-from blobsql.serve import Backend, Server
+from blobsql.serve import (Backend, InstanceMapRouter, RootPrefixRouter,
+                           Server)
 from blobsql.serve.pgwire import (OID_BYTEA, OID_FLOAT8, OID_INT8, OID_TEXT,
                                   PGHandler)
+from blobsql.serve.scram import (ScramServerSession, format_verifier,
+                                 parse_verifier, verifier_from_password)
 
 SSL_REQUEST = 80877103
 PROTO_V3 = 196608
@@ -98,6 +104,48 @@ class PGClient:
                     inner = hashlib.md5((password + user).encode()).hexdigest()
                     outer = hashlib.md5(inner.encode() + salt).hexdigest()
                     self._send_msg(b"p", b"md5" + outer.encode() + b"\x00")
+                elif code == 10:  # SASL mechanisms request
+                    assert password is not None, "server asked for a password"
+                    mechs = [m for m in payload[4:].split(b"\x00") if m]
+                    assert b"SCRAM-SHA-256" in mechs, mechs
+                    self._scram_nonce = base64.b64encode(
+                        os.urandom(18)).decode()
+                    self._scram_bare = f"n=,r={self._scram_nonce}"
+                    first = ("n,," + self._scram_bare).encode()
+                    self._send_msg(b"p", b"SCRAM-SHA-256\x00"
+                                   + struct.pack("!i", len(first)) + first)
+                elif code == 11:  # SASL continue: server-first-message
+                    server_first = payload[4:].decode()
+                    attrs = dict(p.split("=", 1)
+                                 for p in server_first.split(","))
+                    full_nonce = attrs["r"]
+                    assert full_nonce.startswith(self._scram_nonce)
+                    salt = base64.b64decode(attrs["s"])
+                    iterations = int(attrs["i"])
+                    salted = hashlib.pbkdf2_hmac(
+                        "sha256", password.encode(), salt, iterations)
+                    client_key = hmac.new(salted, b"Client Key",
+                                          hashlib.sha256).digest()
+                    stored_key = hashlib.sha256(client_key).digest()
+                    without_proof = f"c=biws,r={full_nonce}"
+                    auth_msg = (f"{self._scram_bare},{server_first},"
+                                f"{without_proof}")
+                    client_sig = hmac.new(stored_key, auth_msg.encode(),
+                                          hashlib.sha256).digest()
+                    proof = bytes(a ^ b
+                                  for a, b in zip(client_key, client_sig))
+                    server_key = hmac.new(salted, b"Server Key",
+                                          hashlib.sha256).digest()
+                    self._scram_server_sig = base64.b64encode(
+                        hmac.new(server_key, auth_msg.encode(),
+                                 hashlib.sha256).digest()).decode()
+                    final = (f"{without_proof},p="
+                             f"{base64.b64encode(proof).decode()}").encode()
+                    self._send_msg(b"p", final)
+                elif code == 12:  # SASL final: server-final-message
+                    server_final = payload[4:].decode()
+                    assert server_final == "v=" + self._scram_server_sig, \
+                        server_final
                 else:
                     raise AssertionError(f"unexpected auth request {code}")
             elif mtype == b"E":
@@ -944,3 +992,294 @@ def test_transaction_via_extended_protocol(served):
         assert decode_rows(columns, rows) == [["fig"]]
     finally:
         client.close()
+
+
+# -- P3: SCRAM-SHA-256 auth ---------------------------------------------------------
+
+def test_scram_rfc7677_vector():
+    """The RFC 7677 section 3 example exchange (user 'user', password
+    'pencil'), replayed against our server-side session with the fixed
+    salt and server nonce from the RFC."""
+    salt = base64.b64decode("W22ZaJ0SNY7soEsUEjb6gQ==")
+    verifier = verifier_from_password("pencil", salt=salt, iterations=4096)
+    session = ScramServerSession(
+        verifier, nonce_fn=lambda: "%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0")
+    server_first = session.start("n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+    assert server_first == (
+        "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+        "s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096")
+    server_final = session.finish(
+        "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,"
+        "p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=")
+    assert server_final == "v=6rriTRBi23WpRR/wtup+mMhUZUn/dB5nLTJRsjl95G4="
+
+
+def test_scram_verifier_format_roundtrip():
+    v = verifier_from_password("secret", salt=b"0123456789abcdef")
+    assert parse_verifier(format_verifier(v)) == v
+
+
+def _scram_server(tmp_path, users, default_password=None):
+    c = _seed_container(tmp_path)
+    backend = Backend(c, str(tmp_path / "snaps"), auth="scram", users=users,
+                      default_password=default_password)
+    server = Server(backend, PGHandler, "127.0.0.1", 0)
+    return server, server.start()
+
+
+def test_scram_auth_success(tmp_path):
+    server, port = _scram_server(tmp_path, {"alice": "secret"})
+    try:
+        client = PGClient(port, user="alice", database="testdb",
+                          password="secret")
+        try:
+            _c, rows, _t = client.query("SELECT name FROM items ORDER BY id")
+            assert [r[0] for r in rows] == [b"apple", b"pear"]
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_scram_wrong_password(tmp_path):
+    server, port = _scram_server(tmp_path, {"alice": "secret"})
+    try:
+        with pytest.raises(PgError) as exc:
+            PGClient(port, user="alice", database="testdb", password="wrong")
+        assert exc.value.code == "28P01"
+    finally:
+        server.stop()
+
+
+def test_scram_unknown_user_gets_mock_exchange(tmp_path):
+    """Unknown users get a full exchange that fails at the proof check
+    (no user enumeration), like PostgreSQL's mock authentication."""
+    server, port = _scram_server(tmp_path, {"alice": "secret"})
+    try:
+        with pytest.raises(PgError) as exc:
+            PGClient(port, user="mallory", database="testdb", password="x")
+        assert exc.value.code == "28P01"
+    finally:
+        server.stop()
+
+
+def test_scram_precomputed_verifier(tmp_path):
+    """A user entry may hold a PostgreSQL-format verifier instead of a
+    plaintext password."""
+    verifier = format_verifier(verifier_from_password("secret"))
+    server, port = _scram_server(tmp_path, {"alice": {"verifier": verifier}})
+    try:
+        client = PGClient(port, user="alice", database="testdb",
+                          password="secret")
+        try:
+            client.query("SELECT 1")
+        finally:
+            client.close()
+        with pytest.raises(PgError) as exc:
+            PGClient(port, user="alice", database="testdb", password="wrong")
+        assert exc.value.code == "28P01"
+    finally:
+        server.stop()
+
+
+def test_scram_default_password(tmp_path):
+    server, port = _scram_server(tmp_path, {}, default_password="secret")
+    try:
+        client = PGClient(port, user="anyone", database="testdb",
+                          password="secret")
+        try:
+            client.query("SELECT 1")
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+# -- P3: authorize hook (CONNECT grants) ----------------------------------------------
+
+def test_authorize_restricts_databases(tmp_path):
+    c = _seed_container(tmp_path)
+    c.copy_database("testdb", "otherdb")
+    backend = Backend(c, str(tmp_path / "snaps"), auth="trust",
+                      users={"alice": {"databases": ["testdb"]}})
+    server = Server(backend, PGHandler, "127.0.0.1", 0)
+    port = server.start()
+    try:
+        client = PGClient(port, user="alice", database="testdb")
+        try:
+            client.query("SELECT 1")
+        finally:
+            client.close()
+        with pytest.raises(PgError) as exc:
+            PGClient(port, user="alice", database="otherdb")
+        assert exc.value.code == "42501"
+        # users without an entry keep the default allow
+        client = PGClient(port, user="bob", database="otherdb")
+        client.close()
+    finally:
+        server.stop()
+
+
+# -- P3: instance routing (instance = container, branch = database) -------------------
+
+def _instance_containers(base):
+    """Two instance containers under base/<name>/store, each with a 'main'
+    database holding one table named after the instance."""
+    containers = {}
+    for name in ("aa", "bb"):
+        store = FileSystemBackend(str(base / name / "store"))
+        cache = BlockCache(str(base / name / "cache"))
+        c = Container(store, cache=cache, name=name)
+        c.create()
+        local = base / f"{name}.sqlite"
+        conn = sqlite3.connect(local)
+        conn.execute(f"CREATE TABLE items_{name} (id INTEGER PRIMARY KEY, "
+                     "v TEXT)")
+        conn.execute(f"INSERT INTO items_{name} (v) VALUES ('{name}-row')")
+        conn.commit()
+        conn.close()
+        c.upload_database(str(local), "main")
+        containers[name] = c
+    return containers
+
+
+def _routed_server(tmp_path, containers):
+    router = InstanceMapRouter(containers)
+    backend = Backend(None, str(tmp_path / "snaps"), auth="trust",
+                      router=router)
+    server = Server(backend, PGHandler, "127.0.0.1", 0)
+    return server, server.start()
+
+
+def test_instance_routing(tmp_path):
+    containers = _instance_containers(tmp_path)
+    containers["aa"].copy_database("main", "branch1")
+    server, port = _routed_server(tmp_path, containers)
+    try:
+        # bare instance name routes to the container's main database
+        client = PGClient(port, database="aa")
+        try:
+            _c, rows, _t = client.query("SELECT v FROM items_aa")
+            assert rows == [[b"aa-row"]]
+            _c, rows, _t = client.query("SELECT current_database()")
+            assert rows == [[b"aa"]]
+        finally:
+            client.close()
+        # instance/branch routes to the branch database (CoW fork)
+        client = PGClient(port, database="aa/branch1")
+        try:
+            _c, rows, _t = client.query("SELECT v FROM items_aa")
+            assert rows == [[b"aa-row"]]
+            _c, rows, _t = client.query("SELECT current_database()")
+            assert rows == [[b"aa/branch1"]]
+        finally:
+            client.close()
+        # a different instance is a different container
+        client = PGClient(port, database="bb")
+        try:
+            _c, rows, _t = client.query("SELECT v FROM items_bb")
+            assert rows == [[b"bb-row"]]
+            with pytest.raises(PgError) as exc:
+                client.query("SELECT v FROM items_aa")
+            assert exc.value.code == "42P01"
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_instance_routing_unknown_names(tmp_path):
+    containers = _instance_containers(tmp_path)
+    server, port = _routed_server(tmp_path, containers)
+    try:
+        for name in ("zz", "aa/nope", "../etc", "aa/../../bb"):
+            with pytest.raises(PgError) as exc:
+                PGClient(port, database=name)
+            assert exc.value.code == "3D000", name
+    finally:
+        server.stop()
+
+
+def test_instance_pg_database_lists_branches(tmp_path):
+    containers = _instance_containers(tmp_path)
+    containers["aa"].copy_database("main", "branch1")
+    server, port = _routed_server(tmp_path, containers)
+    try:
+        client = PGClient(port, database="aa")
+        try:
+            _c, rows, _t = client.query(
+                "SELECT datname FROM pg_database ORDER BY datname")
+            assert [r[0] for r in rows] == [b"aa", b"aa/branch1"]
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_instance_branch_write_isolated(tmp_path):
+    """A write on a branch does not touch main (copy-on-write fork)."""
+    containers = _instance_containers(tmp_path)
+    containers["aa"].copy_database("main", "branch1")
+    server, port = _routed_server(tmp_path, containers)
+    try:
+        client = PGClient(port, database="aa/branch1")
+        try:
+            client.query("INSERT INTO items_aa (v) VALUES ('branch-row')")
+        finally:
+            client.close()
+        client = PGClient(port, database="aa")
+        try:
+            _c, rows, _t = client.query("SELECT v FROM items_aa ORDER BY id")
+            assert [r[0] for r in rows] == [b"aa-row"]
+        finally:
+            client.close()
+        client = PGClient(port, database="aa/branch1")
+        try:
+            _c, rows, _t = client.query("SELECT v FROM items_aa ORDER BY id")
+            assert [r[0] for r in rows] == [b"aa-row", b"branch-row"]
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_root_prefix_router(tmp_path):
+    """Instance mode with an fs:// store root: containers are opened
+    lazily at <root>/<instance>."""
+    root = tmp_path / "root"
+    for name in ("aa", "bb"):
+        store = FileSystemBackend(str(root / name))
+        c = Container(store, cache=BlockCache(str(tmp_path / f"{name}-cache")),
+                      name=name)
+        c.create()
+        local = tmp_path / f"{name}.sqlite"
+        conn = sqlite3.connect(local)
+        conn.execute(f"CREATE TABLE items_{name} (id INTEGER PRIMARY KEY, "
+                     "v TEXT)")
+        conn.execute(f"INSERT INTO items_{name} (v) VALUES ('{name}-row')")
+        conn.commit()
+        conn.close()
+        c.upload_database(str(local), "main")
+    router = RootPrefixRouter(f"fs://{root}", str(tmp_path / "router-cache"))
+    backend = Backend(None, str(tmp_path / "snaps"), auth="trust",
+                      router=router)
+    server = Server(backend, PGHandler, "127.0.0.1", 0)
+    port = server.start()
+    try:
+        client = PGClient(port, database="aa")
+        try:
+            _c, rows, _t = client.query("SELECT v FROM items_aa")
+            assert rows == [[b"aa-row"]]
+        finally:
+            client.close()
+        client = PGClient(port, database="bb")
+        try:
+            _c, rows, _t = client.query("SELECT v FROM items_bb")
+            assert rows == [[b"bb-row"]]
+        finally:
+            client.close()
+        with pytest.raises(PgError) as exc:
+            PGClient(port, database="zz")
+        assert exc.value.code == "3D000"
+    finally:
+        server.stop()
