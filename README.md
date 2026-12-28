@@ -219,9 +219,10 @@ blobsql serve --instances instances.json --users users.json --auth scram
 # connect with dbname "app" (the instance's main database) or "app/branch1"
 ```
 
-Design points: single-writer topology; instance = container, branch =
-database within it (no cross-instance branching); schemas flattened to
-`public`; SCRAM-SHA-256 auth with ephemeral startup-injected user config
+Design points: writers serialize per database on a store-side lease
+(multi-writer verified through the wire, within and across server
+processes); instance = container, branch = database within it (no
+cross-instance branching); schemas flattened to `public`; SCRAM-SHA-256 auth with ephemeral startup-injected user config
 and per-database CONNECT grants; simple + extended query protocols,
 explicit transactions, COPY IN/OUT (text + binary), and a
 pg_catalog/information_schema emulation subset. Verified with psycopg3 and

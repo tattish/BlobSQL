@@ -17,11 +17,18 @@ container).
   authoritative state and can be killed at any moment without losing
   committed data; configuration (users, instance map) is ephemeral,
   startup-injected config.
-- **Single-writer topology.** Saman's control planes are single machines;
-  one connection may hold the write lease for a whole BEGIN..COMMIT span.
-  Concurrent-write performance work (WAL integration in the server,
-  tablespace-aware leasing, lease-wait tuning, multi-writer scenarios) is
-  long-term backlog, not current scope.
+- **Multi-writer functions; single-writer is a deployment guide, not a
+  hard constraint.** Writers serialize per database on a store-side lease:
+  competitors wait (poll every 0.5 s, up to `lease_wait`, default 60 s)
+  and then fail cleanly with `55P03` — no lost updates. Verified with
+  concurrent clients through the wire, both within one server process and
+  across two server processes on the same store, with the ground truth
+  read directly from the store. Saman's control planes are single
+  machines, which is why the defaults lean single-writer (an explicit
+  transaction holds the lease for its whole BEGIN..COMMIT span, TTL
+  3600 s). Non-serialized concurrency (WAL-mode appends in the server,
+  tablespace-aware leasing, lease-wait tuning, more extensive
+  multi-writer testing) is long-term backlog.
 - **Only the features needed now.** The compatibility suite lives in Saman;
   this doc lists what is implemented and what is deliberately not.
 - **Dialect-agnostic core.** The serve package is split so further
@@ -161,8 +168,8 @@ Legacy modes are kept for tools integration; SCRAM-SHA-256 is the real mode.
   rejected with `25P02` until rollback; `COMMIT` in a failed transaction
   rolls back and reports `ROLLBACK`, as PostgreSQL does.
 - An explicit transaction holds one write session (and its lease) for the
-  whole BEGIN..COMMIT span — safe in the single-writer topology this
-  frontend targets (lease TTL 3600 s).
+  whole BEGIN..COMMIT span (lease TTL 3600 s); competitors wait on the
+  lease (up to `lease_wait`, then `55P03`).
 - Connection drop rolls back the open transaction; `ReadyForQuery` carries
   the real idle/in-transaction/failed status byte.
 - `DISCARD ALL` is a no-op outside transactions (error inside one).
@@ -229,9 +236,10 @@ feature not supported `0A000`.
   API/CLI (`create`, `copy`, `delete`), not through the wire protocol.
 - The server uses Phase-1 write sessions; WAL-mode integration in the
   server, tablespace-aware leasing, and lease-wait tuning are backlog.
-- Multi-writer scenarios are out of scope (single-writer topology). Note
-  also that the `fs://` test emulator's concurrency semantics differ from
-  real object stores — see
+- Non-serialized multi-writer concurrency (WAL-mode appends through the
+  server) is backlog; lease-serialized multi-writer is verified (see
+  above). Note also that the `fs://` test emulator's concurrency semantics
+  differ from real object stores — see
   [fs-backend-concurrency.md](fs-backend-concurrency.md) before
   interpreting `fs://` concurrency test failures.
 
