@@ -10,11 +10,24 @@ multi-writer WAL quarantine is lifted.
 
 ## Backlog (unordered, future phases)
 
-1. **Tablespace-aware leasing through the wire.** Phase-1 serve sessions
+1. **Real-provider storage tests (AWS S3, Azure Blob, GCS).** The default
+   suite validates the wire-format backends against in-process dev servers
+   and published signing vectors only. Opt-in tests against real services
+   are implemented but dormant: `tests/test_real_providers.py` (marker
+   `real_provider`, skipped unless `BLOBSQL_TEST_S3_STORE` /
+   `BLOBSQL_TEST_AZ_STORE` / `BLOBSQL_TEST_GS_STORE` hold full store URIs)
+   and the manually-dispatched `real-providers` GitHub Actions workflow
+   (`.github/workflows/real-providers.yml`), which maps repository secrets
+   to those variables — configured providers run, unconfigured ones skip.
+   Remaining action: configure the secrets on dedicated test
+   buckets/containers and dispatch the workflow. Safety: targets holding
+   non-test data are refused. Tracked in the GitHub issue "Real-provider
+   storage tests (AWS S3, Azure Blob, GCS)".
+2. **Tablespace-aware leasing through the wire.** Phase-1 serve sessions
    currently lease all domains; the engine supports restricting a session
    to the tables it touches (`WriteSession(tables=...)`). Inferring the
    touched tables from arbitrary client SQL is the open design question.
-2. **Cross-process applier hardening.** The WAL append + staleness check +
+3. **Cross-process applier hardening.** The WAL append + staleness check +
    retract runs as one critical section under the container lock, which
    `apply_wal` holds for its whole run — so an in-process applier cannot
    fold an entry in that window. A *cross-process* applier (cron
@@ -23,13 +36,13 @@ multi-writer WAL quarantine is lifted.
    append→check window remains. Closing it fully needs an applier-side
    guard (e.g. validating each entry's `base_version` against the fold
    position before folding).
-3. **fs:// emulator remaining differences** (lower risk): per-instance
+4. **fs:// emulator remaining differences** (lower risk): per-instance
    version-id counters can collide across two instances on one root;
    `list()` etag/version_id pairing. See
    [fs-backend-concurrency.md](fs-backend-concurrency.md).
-4. **Lease-wait tuning as serve options** — done (`--lease-wait`,
+5. **Lease-wait tuning as serve options** — done (`--lease-wait`,
    `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
-5. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
+6. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
    dialect-agnostic serve core.
 
 ## Building hosted, branchable database offerings

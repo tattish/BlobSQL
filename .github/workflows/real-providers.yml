@@ -1,0 +1,46 @@
+name: real-providers
+
+# Opt-in validation against REAL object storage (AWS S3, Azure Blob, GCS).
+#
+# Runs ONLY on manual dispatch (Actions tab -> "real-providers" -> Run
+# workflow) and only for the providers whose repository secret is
+# configured; unconfigured providers skip cleanly. It never runs on push,
+# so real-storage costs are only incurred on demand.
+#
+# Setup (repository Settings -> Secrets and variables -> Actions):
+#   BLOBSQL_TEST_S3_STORE   full store URI, e.g.
+#     s3://bucket?endpoint=https%3A%2F%2Fs3.example&region=eu&access_key=AK&secret_key=SK
+#   BLOBSQL_TEST_AZ_STORE   az://container?account=acct&key=<base64>&endpoint=https%3A%2F%2F...
+#   BLOBSQL_TEST_GS_STORE   gs://bucket?access_key=GOOG...&secret_key=...
+#
+# Use DEDICATED test buckets/containers: the tests create and delete
+# databases in the target and refuse (skip) any target whose manifest
+# holds non-test data. Tracked in the "Real-provider storage tests" issue.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  real-providers:
+    runs-on: ubuntu-latest
+    # Secrets cannot be referenced in if: conditionals, so they are mapped
+    # to env here; the tests themselves skip per provider when the variable
+    # is empty (the indicator), which is the action logic for "configured
+    # providers run, unconfigured ones skip".
+    env:
+      BLOBSQL_TEST_S3_STORE: ${{ secrets.BLOBSQL_TEST_S3_STORE }}
+      BLOBSQL_TEST_AZ_STORE: ${{ secrets.BLOBSQL_TEST_AZ_STORE }}
+      BLOBSQL_TEST_GS_STORE: ${{ secrets.BLOBSQL_TEST_GS_STORE }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: uv sync --extra test --locked
+
+      - name: Run real-provider tests (unconfigured providers skip)
+        run: uv run --no-sync python -m pytest tests/test_real_providers.py -q -rs

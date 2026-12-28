@@ -22,3 +22,6 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "real_provider: opt-in tests against real object storage (skipped unless the BLOBSQL_TEST_*_STORE env vars are set; run via the real-providers workflow)",
+]
