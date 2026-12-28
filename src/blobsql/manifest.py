@@ -32,7 +32,7 @@ KV_FILE = "bcv_kv.bcv"
 # CBS tooling stops at the block lists and never reads them)
 _ROUTING_MARKER = b"\x00SQCR"  # routing sidecar pin (tablespace assignments)
 _DOMAINS_MARKER = b"\x00SQCD"  # per-block storage domains (multi-account)
-_WAL_SEQ_MARKER = b"\x00SQCW"  # WAL: last applied seq + applied-entry ring
+_WAL_SEQ_MARKER = b"\x00SQCW"  # WAL: last applied seq + applied/skipped rings
 
 DBNAME_SIZE = 128
 MIN_NAMEBYTES = 12
@@ -83,14 +83,21 @@ class Manifest:
     # manifest (0 = none yet), plus a bounded ring of recently applied
     # (seq, writer) pairs. The ring lets a racing appender tell "my entry
     # was applied" apart from "my entry was stranded below wal_seq" after
-    # its PUT (see Container.wal_append / apply_wal). Serialized in the
-    # trailing extension section; omitted when wal_seq is 0 (Phase 1
-    # manifests stay byte-identical).
+    # its PUT (see Container.wal_append / apply_wal). wal_skipped is the
+    # bounded ring of (seq, writer) pairs the applier's consistency guard
+    # refused to fold (stale base) - tombstoned entries are never folded
+    # and are filtered out of wal_pending, so readers and writers never
+    # see them. Serialized in the trailing extension section; omitted when
+    # wal_seq is 0 (Phase 1 manifests stay byte-identical).
     wal_seq: int = 0
     wal_applied: list = field(default_factory=list)
+    wal_skipped: list = field(default_factory=list)
 
     def wal_applied_set(self) -> set:
         return set((s, w) for s, w in self.wal_applied)
+
+    def wal_skipped_set(self) -> set:
+        return set((s, w) for s, w in self.wal_skipped)
 
     # -- lookups -----------------------------------------------------------
 
@@ -259,12 +266,13 @@ class Manifest:
         if domains:
             blob = json.dumps(domains, separators=(",", ":")).encode("utf-8")
             out += _DOMAINS_MARKER + struct.pack(">I", len(blob)) + blob
-        # WAL state (Phase 2): last applied seq + the applied-entry ring;
+        # WAL state (Phase 2): last applied seq + the applied/skipped rings;
         # omitted when wal_seq is 0 (Phase 1 manifests stay byte-identical)
         if self.wal_seq:
             blob = json.dumps(
                 {"seq": self.wal_seq,
-                 "applied": [[s, w] for s, w in self.wal_applied[-1024:]]},
+                 "applied": [[s, w] for s, w in self.wal_applied[-1024:]],
+                 "skipped": [[s, w] for s, w in self.wal_skipped[-1024:]]},
                 separators=(",", ":")).encode("utf-8")
             out += _WAL_SEQ_MARKER + struct.pack(">I", len(blob)) + blob
         return bytes(out)
@@ -337,6 +345,7 @@ class Manifest:
         # optional WAL state section after the domains marker
         wal_seq = 0
         wal_applied: list = []
+        wal_skipped: list = []
         if data[p:p + 5] == _WAL_SEQ_MARKER:
             wlen = struct.unpack(">I", data[p + 5: p + 9])[0]
             blob = data[p + 9: p + 9 + wlen]
@@ -344,11 +353,14 @@ class Manifest:
             wal_seq = int(wobj["seq"])
             wal_applied = [(int(s), str(w))
                            for s, w in wobj.get("applied", [])]
+            wal_skipped = [(int(s), str(w))
+                           for s, w in wobj.get("skipped", [])]
         return cls(blocksize=blocksize, namesize=namesize, max_dbid=max_dbid,
                    databases=dbs, delete_list=deletes, etag=etag,
                    version_id=version_id,
                    routing_version_id=routing_version_id,
-                   wal_seq=wal_seq, wal_applied=wal_applied)
+                   wal_seq=wal_seq, wal_applied=wal_applied,
+                   wal_skipped=wal_skipped)
 
 
 def resolve_blocks(manifest: Manifest, db: ManifestDb) -> list[bytes]:

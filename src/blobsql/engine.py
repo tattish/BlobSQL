@@ -78,6 +78,13 @@ class WriteConflict(Exception):
     """Another writer committed (or holds the lease) since our last poll."""
 
 
+class WalBaseRejected(WriteConflict):
+    """The applier's consistency guard tombstoned our WAL entry: its base
+    state no longer matches the fold position. The caller must re-snapshot
+    and retry the whole write (writer.py translates this to
+    WalSnapshotStale)."""
+
+
 class LeaseError(Exception):
     pass
 
@@ -416,7 +423,9 @@ class Container:
                    blocks: list[bytes] | None = None,
                    overrides: dict[int, bytes] | None = None,
                    domains: list[str] | None = None,
-                   writer: str | None = None) -> int:
+                   writer: str | None = None,
+                   base_cutoff: int | None = None,
+                   base_pending: list | None = None) -> int:
         """Append a WAL entry for db_name (Phase 2). Returns the assigned seq.
 
         The WAL key is ``_wal/<db>/<seq:020d>.json`` — the seq is the only
@@ -430,18 +439,24 @@ class Container:
         concurrent-scan race (two processes both compute the same seq —
         exactly one wins).
 
+        base_cutoff / base_pending record the writer's base state in the
+        entry so the applier's consistency guard can verify it at fold time.
+
         Post-PUT verification: between our list scan and our PUT, an applier
         may have committed wal_seq >= our seq. Our entry would then be
         stranded at seq <= wal_seq, invisible to readers. So after the PUT we
-        re-fetch the manifest and check the applied ring: if wal_seq >= our
-        seq and our (seq, writer) is NOT in the ring, our entry was stranded
-        - we delete it and re-append with a fresh seq. The write is never
-        lost; at worst it is applied late.
+        re-fetch the manifest and check the rings: if our (seq, writer) is in
+        the skipped ring, the guard tombstoned our entry (stale base) - we
+        delete it and raise WalBaseRejected so the caller re-snapshots; if
+        wal_seq >= our seq and our pair is in NEITHER ring, our entry was
+        stranded - we delete it and re-append with a fresh seq. The write is
+        never lost; at worst it is applied late or retried.
         """
         writer = writer or new_writer_id()
         entry_template = make_wal_entry(
             0, writer, base_version, nblocks,
-            full=full, blocks=blocks, overrides=overrides, domains=domains)
+            full=full, blocks=blocks, overrides=overrides, domains=domains,
+            base_cutoff=base_cutoff, base_pending=base_pending)
         with self._lock:
             for _attempt in range(50):
                 manifest = self._fetch_manifest()
@@ -462,6 +477,16 @@ class Container:
                 except PreconditionFailed:
                     continue  # another writer took this seq; retry
                 fresh = self._fetch_manifest()
+                if (seq, writer) in fresh.wal_skipped_set():
+                    # the guard tombstoned our entry: the base is stale,
+                    # re-appending with the same base would loop forever
+                    try:
+                        self.store.delete(key)
+                    except NotFound:
+                        pass
+                    raise WalBaseRejected(
+                        f"WAL entry {seq} for {db_name!r} was rejected by "
+                        "the applier's consistency guard (stale base)")
                 if (fresh.wal_seq >= seq
                         and (seq, writer) not in fresh.wal_applied_set()):
                     # stranded below wal_seq: remove and re-append higher
@@ -501,6 +526,7 @@ class Container:
     def _wal_pending_from(self, db_name: str, manifest) -> list[dict]:
         cutoff = manifest.wal_seq
         applied = manifest.wal_applied_set()
+        skipped = manifest.wal_skipped_set()
         pending: list[tuple[int, str, dict]] = []
         prefix = f"_wal/{db_name}/"
         for info in self.store.list(prefix=prefix):
@@ -519,6 +545,9 @@ class Container:
             writer = entry.get("writer", "")
             if (seq, writer) in applied:
                 continue  # applied (still inside the ring): done
+            if (seq, writer) in skipped:
+                continue  # tombstoned by the consistency guard: never folds,
+                # and readers/writers must not see it
             if seq <= cutoff:
                 continue  # applied and aged out of the ring: done
             pending.append((seq, info.key, entry))
@@ -527,6 +556,48 @@ class Container:
         # absent guarantees uniqueness). No dedup needed, but we keep the
         # sort for deterministic ordering.
         return [{"seq": s, "key": k, **e} for s, k, e in pending]
+
+    def _wal_guard_ok(self, w: dict, seq: int, version: int,
+                      folded_pairs: set) -> bool:
+        """Consistency guard: may the applier fold WAL entry w (at `seq`)
+        when the fold position is `version` (the chain version the entry
+        would extend) and `folded_pairs` are the (seq, writer) pairs folded
+        so far (previous passes' ring plus this pass's folds below seq)?
+
+        Entries carrying the base description (base_version / base_cutoff /
+        base_pending, written by current writers) fold only when the state
+        at their seq still equals the writer's base state:
+
+        * (a) position: `version` must equal the entry's base_version -
+          catches count-level drift (extra or missing folds below seq,
+          including stranded repairs, which the pair checks cannot see);
+        * (b) members: every base_pending pair must already be folded (all
+          base pairs have seq < this entry's seq, so they were processed
+          earlier in this pass or in previous passes) - catches retracted
+          base entries and same-seq replacement, which (a) cannot see;
+        * (c) no extras: no pair folded with base_cutoff < seq' < seq may be
+          outside base_pending (pairs with seq' <= base_cutoff were folded
+          before the writer's snapshot and are part of its base tip).
+
+        Legacy entries without base_pending fold unguarded (backward
+        compatibility during rolling upgrades). Ring bounds (1024 pairs)
+        mean very old folds age out of `folded_pairs`; that can cause a
+        false tombstone (safe: the writer retracts and retries) but not a
+        false fold, because (a) still pins the position.
+        """
+        if "base_pending" not in w:
+            return True  # legacy entry: fold unguarded
+        if version != w.get("base_version", 0):
+            return False  # (a) position drift
+        base_pending = {(int(s), str(wr))
+                        for s, wr in (w.get("base_pending") or [])}
+        if not base_pending <= folded_pairs:
+            return False  # (b) a base entry was retracted or replaced
+        base_cutoff = int(w.get("base_cutoff", 0))
+        for s2, w2 in folded_pairs:
+            if base_cutoff < s2 < seq and (s2, w2) not in base_pending:
+                return False  # (c) an entry outside the base was folded
+        return True
 
     def apply_wal(self, db_name: str, *,
                   max_entries: int = 1000) -> dict:
@@ -551,6 +622,17 @@ class Container:
         * every applied (seq, writer) goes into the applied ring (bounded to
           the newest 1024), so a racing appender can verify after its PUT
           that its entry landed, and distinguish that from a stranded one;
+        * consistency-based folding: entries carrying their base description
+          (base_version / base_cutoff / base_pending) are folded only when
+          the state at their seq still equals the writer's base (see
+          _wal_guard_ok). A entry that fails the guard is tombstoned into
+          the wal_skipped ring in the same CAS commit - never folded, and
+          filtered out of wal_pending so readers and writers never see it;
+          the writer detects the tombstone and retries with a fresh
+          snapshot. This closes the cross-process append-to-check window:
+          an external applier can no longer fold a stale-based entry, and a
+          folded entry is always guard-approved, so a writer whose entry
+          landed in the applied ring can return success safely;
         * applied entries are deleted eagerly (best effort, after the
           commit): an appender whose post-PUT check fires finds its entry
           already gone - it checks the ring, sees it was applied, and
@@ -570,6 +652,7 @@ class Container:
                     manifest = self._fetch_manifest()
                     cutoff = manifest.wal_seq
                     applied_ring = manifest.wal_applied_set()
+                    skipped_ring = manifest.wal_skipped_set()
                     # all listed entries needing a fold: seq > wal_seq, plus
                     # stranded ones (seq <= wal_seq but not in the ring).
                     # With seq-only keys, each seq maps to exactly one entry
@@ -592,6 +675,8 @@ class Container:
                         writer = entry.get("writer", "")
                         if (seq, writer) in applied_ring:
                             continue  # applied (still inside the ring)
+                        if (seq, writer) in skipped_ring:
+                            continue  # tombstoned by the guard: never folds
                         if seq <= cutoff:
                             # stranded: a racing applier committed past this
                             # seq without folding it in, or the writer
@@ -603,7 +688,7 @@ class Container:
                             continue
                         todo.append((seq, info.key, entry))
                     if not todo:
-                        return {"applied": 0, "wal_seq": cutoff,
+                        return {"applied": 0, "wal_seq": cutoff, "skipped": 0,
                                 "reason": "nothing pending"}
                     todo.sort(key=lambda t: t[0])
                     batch = todo[:max_entries]
@@ -612,8 +697,11 @@ class Container:
                     version = tip.version if tip else 0
                     parentid = tip.dbid if tip else 0
                     applied = 0
+                    rejected = 0
                     last_seq = cutoff
                     new_ring = list(manifest.wal_applied)
+                    new_skipped = list(manifest.wal_skipped)
+                    folded_pairs = set(new_ring)
                     # effective image: committed tip blocks + pending tail
                     # folded in memory. Writers compute their entries
                     # against the effective state, so a delta's overrides
@@ -631,6 +719,17 @@ class Container:
                         # writer id comes from the entry JSON (not the key)
                         writer = w.get("writer", "")
                         last_seq = max(last_seq, seq)
+                        if not self._wal_guard_ok(w, seq, version,
+                                                  folded_pairs):
+                            # consistency guard: the state at this seq no
+                            # longer matches the writer's base. Tombstone
+                            # instead of folding - a stale-based fold would
+                            # clobber concurrent writes. The writer detects
+                            # the tombstone and retries with a fresh snapshot.
+                            new_skipped.append((seq, writer))
+                            skipped_ring.add((seq, writer))
+                            rejected += 1
+                            continue
                         version += 1
                         if w.get("full") and tip is None:
                             blocks = wal_entry_blocks(w, manifest.namesize)
@@ -712,9 +811,11 @@ class Container:
                             parentid = entry.dbid
                             tip = entry
                         new_ring.append((seq, writer))
+                        folded_pairs.add((seq, writer))
                         applied += 1
                     manifest.wal_seq = last_seq
                     manifest.wal_applied = new_ring[-1024:]
+                    manifest.wal_skipped = new_skipped[-1024:]
                     try:
                         self._commit_manifest(manifest)
                         break
@@ -734,7 +835,7 @@ class Container:
                     except Exception:
                         pass
                 return {"applied": applied, "wal_seq": last_seq,
-                        "gc_wal_entries": gc}
+                        "skipped": rejected, "gc_wal_entries": gc}
             finally:
                 try:
                     self.release_lease(db_name, lease)

@@ -107,17 +107,23 @@ Semantics per write path:
 Engine-level hardening that this mode relies on (also benefiting the CLI
 `--wal` path): the staleness check is aware of the manifest's applied ring
 (an applier folding entries between a writer's append and its check is
-detected, and a folded entry is never mistaken for a retraction), and the
+detected, and a folded entry is never mistaken for a retraction); the
 append + check + retract runs as one critical section under the container
 lock, which `apply_wal` holds for its whole run — so an in-process
-applier cannot fold an entry in that window.
+applier cannot fold an entry in that window; and the applier validates
+each entry's base description (`base_cutoff` / `base_pending`, captured
+at snapshot time) against the fold position before folding — an entry
+whose base was retracted or replaced is tombstoned into the manifest's
+`wal_skipped` ring instead of being folded, and writers whose entries
+are tombstoned get a retryable snapshot-stale error.
 
 Limits: do not run Phase-1 and WAL writers against the same database
 concurrently (WAL sessions take no lease, so the Phase-1 lease does not
 serialize them); a cross-process applier does not share the container
-lock, so the narrow append→check window remains (detected by the
-ring-aware check; full closure is backlog item 2 in
-[implementation-plan.md](implementation-plan.md)); every committed write
+lock, so a narrow residual window remains — a writer whose pair-check
+passes can still be tombstoned later in a rare triple-coincidence case
+(the asynchronous protocol cannot fully close this without synchronous
+confirmation; the safe direction is preferred); every committed write
 appends one chain entry, so run `blobsql compact` periodically like any
 delta-mode usage.
 

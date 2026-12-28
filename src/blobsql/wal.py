@@ -17,6 +17,8 @@ WAL entry format (JSON):
       "seq": 42,                          monotonic sequence number
       "writer": "abc123",                 writer id
       "base_version": 3,                  chain version the writer started from
+      "base_cutoff": 3,                   manifest wal_seq at snapshot time
+      "base_pending": [[5, "def456"]],     (seq, writer) pairs pending at snapshot
       "nblocks": 11,                      total blocks in the new image
       "full": false,                      true = full block list
       "blocks": null,                     [hex blockid, ...] when full=true
@@ -29,6 +31,14 @@ WAL entry format (JSON):
 onto an existing database (the applier replaces the block list, same as a
 Phase 1 full commit); it is false for delta writes onto an existing
 database (the applier appends a sparse layer).
+
+`base_cutoff` / `base_pending` let the applier verify, at fold time, that
+the state at this entry's seq still equals the writer's base state
+(consistency-based folding): the entry folds only when the fold position
+equals `base_version`, every `base_pending` pair has been folded, and no
+entry below this seq outside the base was folded since `base_cutoff`.
+Otherwise the applier tombstones the entry into the manifest's
+`wal_skipped` ring instead of folding it.
 
 The applier (Container.apply_wal) is stateless and crash-safe:
 
@@ -118,8 +128,18 @@ def make_wal_entry(seq: int, writer: str, base_version: int,
                    full: bool = False,
                    blocks: list[bytes] | None = None,
                    overrides: dict[int, bytes] | None = None,
-                   domains: list[str] | None = None) -> dict:
-    """Build a WAL entry dict. Block ids are hex-encoded for JSON."""
+                   domains: list[str] | None = None,
+                   base_cutoff: int | None = None,
+                   base_pending: list | None = None) -> dict:
+    """Build a WAL entry dict. Block ids are hex-encoded for JSON.
+
+    base_cutoff / base_pending describe the writer's base state for the
+    applier's consistency guard (Phase 2 hardening): base_cutoff is the
+    manifest wal_seq at snapshot time, base_pending the (seq, writer)
+    pairs pending at snapshot time. Entries carrying these fields are
+    folded only when the applier's fold position still matches that base;
+    legacy entries without them fold unguarded (backward compatibility).
+    """
     entry: dict = {
         "seq": seq,
         "writer": writer,
@@ -131,6 +151,10 @@ def make_wal_entry(seq: int, writer: str, base_version: int,
         "domains": domains or [],
         "timestamp": time.time(),
     }
+    if base_cutoff is not None:
+        entry["base_cutoff"] = base_cutoff
+    if base_pending is not None:
+        entry["base_pending"] = [[int(s), str(w)] for s, w in base_pending]
     if full:
         entry["blocks"] = [b.hex().upper() for b in (blocks or [])]
     else:

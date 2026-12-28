@@ -689,3 +689,186 @@ def test_wal_provisional_version(fs_container):
     m = c.manifest()
     tip = m.tip("app.db")
     assert tip.version == 2
+
+
+# -- Consistency-based folding (applier guard) --------------------------------
+#
+# Entries written by current writers carry their base description
+# (base_version / base_cutoff / base_pending). The applier folds an entry
+# only when the state at its seq still equals that base; otherwise it
+# tombstones the entry into the manifest's wal_skipped ring (never folded,
+# invisible to wal_pending/readers) and the writer retracts and retries.
+
+def _base_db(c, db="app.db"):
+    """Create db with table t1 via one WAL write, folded in."""
+    with WriteSession(c, db, wal=True, delta=True) as s:
+        conn = s.connect()
+        conn.execute("CREATE TABLE t1 (id INTEGER PRIMARY KEY)")
+        conn.commit(); conn.close()
+        s.commit()
+    result = c.apply_wal(db)
+    assert result["applied"] == 1 and result["skipped"] == 0
+
+
+def _put_crafted_entry(c, db, seq, writer, base_version, *,
+                       base_cutoff=None, base_pending=None,
+                       fill=b"\x11"):
+    """Put a hand-crafted delta WAL entry (dummy block ids) on storage."""
+    entry = make_wal_entry(
+        seq, writer, base_version, 1, full=False,
+        overrides={0: fill * 32},
+        base_cutoff=base_cutoff, base_pending=base_pending)
+    c.store.put(wal_key(db, seq), serialize_wal_entry(entry))
+
+
+def test_manifest_wal_skipped_roundtrip():
+    m = Manifest(blocksize=4096, namesize=32)
+    m.wal_seq = 7
+    m.wal_applied = [(5, "a"), (6, "b")]
+    m.wal_skipped = [(7, "c")]
+    parsed = Manifest.parse(m.compose())
+    assert parsed.wal_seq == 7
+    assert parsed.wal_applied_set() == {(5, "a"), (6, "b")}
+    assert parsed.wal_skipped_set() == {(7, "c")}
+
+
+def test_wal_entry_base_fields_roundtrip():
+    entry = make_wal_entry(9, "w", 4, 1, full=False,
+                           overrides={0: b"\x11" * 32},
+                           base_cutoff=3, base_pending=[(7, "x"), (8, "y")])
+    parsed = parse_wal_entry(serialize_wal_entry(entry))
+    assert parsed["base_cutoff"] == 3
+    assert parsed["base_pending"] == [[7, "x"], [8, "y"]]
+    # legacy entries carry no base fields
+    legacy = make_wal_entry(9, "w", 4, 1, full=False,
+                            overrides={0: b"\x11" * 32})
+    assert "base_pending" not in legacy and "base_cutoff" not in legacy
+
+
+def test_apply_guard_folds_consistent_base(fs_container, tmp_path):
+    """Base pair folded earlier in the same pass: the dependent entry folds."""
+    c = fs_container
+    _base_db(c)
+    # writer A appends (not yet applied)
+    with WriteSession(c, "app.db", wal=True, delta=True) as s:
+        conn = s.connect()
+        conn.execute("INSERT INTO t1 VALUES (1)")
+        conn.commit(); conn.close()
+        s.commit()
+    # writer E snapshots WITH A pending, then appends
+    with WriteSession(c, "app.db", wal=True, delta=True) as s:
+        conn = s.connect()
+        conn.execute("INSERT INTO t1 VALUES (2)")
+        conn.commit(); conn.close()
+        s.commit()
+    result = c.apply_wal("app.db")
+    assert result["applied"] == 2 and result["skipped"] == 0
+    rows = _read_rows(c, "app.db", tmp_path / "snaps")
+    assert [r[0] for r in rows] == [1, 2]
+
+
+def test_apply_guard_tombstones_retracted_base(fs_container, tmp_path):
+    """A base pair retracted before the fold: the dependent entry is
+    tombstoned, never folded, and invisible to readers."""
+    c = fs_container
+    _base_db(c)
+    with WriteSession(c, "app.db", wal=True, delta=True) as s:
+        conn = s.connect()
+        conn.execute("INSERT INTO t1 VALUES (1)")
+        conn.commit(); conn.close()
+        s.commit()
+    seq_a = s.wal_seq
+    # writer E snapshots with A pending, then appends
+    with WriteSession(c, "app.db", wal=True, delta=True) as s:
+        conn = s.connect()
+        conn.execute("INSERT INTO t1 VALUES (2)")
+        conn.commit(); conn.close()
+        s.commit()
+    seq_e = s.wal_seq
+    # A's writer retracts (stale retry) before the applier runs
+    c.store.delete(wal_key("app.db", seq_a))
+    result = c.apply_wal("app.db")
+    assert result["applied"] == 0 and result["skipped"] == 1
+    # tombstoned: invisible to pending lists and readers
+    assert c.wal_pending("app.db") == []
+    m = c._fetch_manifest()
+    assert [s for s, _w in m.wal_skipped] == [seq_e]
+    rows = _read_rows(c, "app.db", tmp_path / "snaps")
+    assert rows == []
+
+
+def test_apply_guard_tombstones_extra_entry(fs_container):
+    """An entry outside the base folded below our seq: tombstone (position
+    drift), even though the pair-level member checks would pass."""
+    c = fs_container
+    _base_db(c)
+    # B folds cleanly (base = tip v1, no pending)
+    _put_crafted_entry(c, "app.db", 2, "wB", 1, base_cutoff=1,
+                       base_pending=[], fill=b"\x22")
+    # E was based on tip v1 with nothing pending, but B folded below it
+    _put_crafted_entry(c, "app.db", 3, "wE", 1, base_cutoff=1,
+                       base_pending=[], fill=b"\x33")
+    result = c.apply_wal("app.db")
+    assert result["applied"] == 1 and result["skipped"] == 1
+    m = c._fetch_manifest()
+    assert (2, "wB") in m.wal_applied_set()
+    assert m.wal_skipped_set() == {(3, "wE")}
+    assert c.wal_pending("app.db") == []
+
+
+def test_apply_guard_tombstones_same_count_replacement(fs_container):
+    """Same fold count but a different member (retract + re-append at the
+    same seq): the position check passes, the member check catches it."""
+    c = fs_container
+    _base_db(c)
+    # E's base includes A(2); A is retracted and B re-appended at seq 2
+    _put_crafted_entry(c, "app.db", 3, "wE", 2, base_cutoff=1,
+                       base_pending=[[2, "wA"]], fill=b"\x44")
+    _put_crafted_entry(c, "app.db", 2, "wB", 1, base_cutoff=1,
+                       base_pending=[], fill=b"\x55")
+    result = c.apply_wal("app.db")
+    assert result["applied"] == 1 and result["skipped"] == 1
+    m = c._fetch_manifest()
+    assert (2, "wB") in m.wal_applied_set()
+    assert m.wal_skipped_set() == {(3, "wE")}
+
+
+def test_apply_guard_legacy_entry_folds_unguarded(fs_container):
+    """Entries without base fields (pre-guard writers) still fold."""
+    c = fs_container
+    _base_db(c)
+    _put_crafted_entry(c, "app.db", 2, "wL", 99)  # no base fields, wrong version
+    result = c.apply_wal("app.db")
+    assert result["applied"] == 1 and result["skipped"] == 0
+
+
+def test_writer_classification_skipped_ring(fs_container):
+    """Own entry in the skipped ring: retract + WalSnapshotStale."""
+    c = fs_container
+    _base_db(c)
+    m = c._fetch_manifest()
+    m.wal_seq = 100
+    m.wal_skipped = [(101, "wX")]
+    c._commit_manifest(m)
+    s = WriteSession(c, "app.db", wal=True, delta=True)
+    with pytest.raises(WalSnapshotStale):
+        s._wal_append_critical(c, "wX", 1, 1, full=False,
+                               overrides={0: b"\x66" * 32},
+                               domains=["default"],
+                               snap_pairs=set(), snap_cutoff=100)
+
+
+def test_writer_classification_applied_ring(fs_container):
+    """Own entry in the applied ring: the guard approved the fold, so the
+    writer returns success instead of retracting a no-op and duplicating."""
+    c = fs_container
+    _base_db(c)
+    m = c._fetch_manifest()
+    m.wal_seq = 100
+    m.wal_applied = [(101, "wX")]
+    c._commit_manifest(m)
+    s = WriteSession(c, "app.db", wal=True, delta=True)
+    seq = s._wal_append_critical(c, "wX", 1, 1, full=True,
+                                 blocks=[b"\x77" * 32], domains=["default"],
+                                 snap_pairs=set(), snap_cutoff=100)
+    assert seq == 101

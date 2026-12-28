@@ -68,7 +68,7 @@ from contextlib import contextmanager
 import hashlib
 
 from .backends import NotFound, PreconditionFailed, StorageError
-from .engine import Container, LeaseError, WriteConflict
+from .engine import (Container, LeaseError, WalBaseRejected, WriteConflict)
 from .manifest import ManifestDb, ManifestError, blockid_to_hex, resolve_blocks
 from .placement import (
     DEFAULT_DOMAIN,
@@ -598,7 +598,8 @@ class WriteSession:
                 # complete image, so it is immune to snapshot staleness
                 seq = self._wal_append_critical(
                     c, writer, base_version, len(blockids),
-                    full=True, blocks=blockids, domains=domains)
+                    full=True, blocks=blockids, domains=domains,
+                    snap_pairs=snap_pairs, snap_cutoff=snap_cutoff)
             else:
                 # delta write: sparse overrides against the EFFECTIVE image.
                 # Compare content hashes (md5 prefixes), not random-suffixed
@@ -644,13 +645,43 @@ class WriteSession:
         check. Without that, an applier that folds our entry in that window
         makes the retract below a no-op (the entry is gone) and the caller's
         retry duplicates an already-durable write. Cross-process appliers do
-        not share the lock; the ring-aware check still detects their folds.
+        not share the lock; the ring-aware check still detects their folds,
+        and the entry's base description lets the applier's consistency
+        guard refuse stale-based folds.
+
+        After the append we classify our own entry from the fresh manifest
+        rings: in the applied ring the guard approved the fold, so the write
+        is durable and correct - return success (retracting would be a no-op
+        and the retry would duplicate it); in the skipped ring the guard
+        rejected the base - retract and retry with a fresh snapshot.
         """
         from .wal import wal_key
+        snap_pairs = snap_pairs or set()
         with c._lock:
-            seq = c.wal_append(self.db_name, base_version, nblocks, full=full,
-                               blocks=blocks, overrides=overrides,
-                               domains=domains, writer=writer)
+            try:
+                seq = c.wal_append(
+                    self.db_name, base_version, nblocks, full=full,
+                    blocks=blocks, overrides=overrides, domains=domains,
+                    writer=writer, base_cutoff=snap_cutoff,
+                    base_pending=sorted(snap_pairs))
+            except WalBaseRejected:
+                # tombstoned between our PUT and the post-PUT check
+                raise WalSnapshotStale()
+            fresh_pending, fresh_manifest = c.wal_pending_with_manifest(
+                self.db_name)
+            ring = fresh_manifest.wal_applied_set()
+            skipped = fresh_manifest.wal_skipped_set()
+            if (seq, writer) in ring:
+                # folded by an applier in the append-to-check window; the
+                # guard approved the fold, so the write is durable
+                return seq
+            if (seq, writer) in skipped:
+                # tombstoned by the guard: the base is stale
+                try:
+                    c.store.delete(wal_key(self.db_name, seq))
+                except NotFound:
+                    pass
+                raise WalSnapshotStale()
             if full:
                 return seq
             # Staleness check. The applier folds entries in seq order.
@@ -687,10 +718,7 @@ class WriteSession:
             # Violation of either makes our delta's parent wrong.
             # Delete our entry and raise: the caller retries the whole
             # session (re-snapshot, re-apply SQL, re-commit).
-            fresh_pending, fresh_manifest = c.wal_pending_with_manifest(
-                self.db_name)
             fresh_pairs = {(w["seq"], w["writer"]) for w in fresh_pending}
-            ring = fresh_manifest.wal_applied_set()
             # (a) entries below our seq, pending or folded, that our
             #     snapshot neither saw pending nor had already folded
             below = {(s, w) for s, w in (fresh_pairs | ring) if s < seq}

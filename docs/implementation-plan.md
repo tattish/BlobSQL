@@ -4,9 +4,10 @@ The ordered backlog, written as the plan for the next implementation
 phases. Current state: the PostgreSQL wire interface (pgwire) is shipped
 and documented ([pgwire-interface.md](pgwire-interface.md)), including
 WAL-mode writes through the wire (`serve --wal`) with a background
-applier; CI is green on Python 3.13 with the full suite (no deselected
-tests); the fs:// emulator's pointer tearing is fixed and the
-multi-writer WAL quarantine is lifted.
+applier and an applier-side consistency guard on folding; CI is green on
+Python 3.13 with the full suite (no deselected tests); the fs://
+emulator's pointer tearing is fixed and the multi-writer WAL quarantine
+is lifted.
 
 ## Backlog (unordered, future phases)
 
@@ -27,22 +28,13 @@ multi-writer WAL quarantine is lifted.
    currently lease all domains; the engine supports restricting a session
    to the tables it touches (`WriteSession(tables=...)`). Inferring the
    touched tables from arbitrary client SQL is the open design question.
-3. **Cross-process applier hardening.** The WAL append + staleness check +
-   retract runs as one critical section under the container lock, which
-   `apply_wal` holds for its whole run — so an in-process applier cannot
-   fold an entry in that window. A *cross-process* applier (cron
-   `blobsql apply`, a second server) does not share the lock; the
-   ring-aware staleness check detects its folds, but the narrow
-   append→check window remains. Closing it fully needs an applier-side
-   guard (e.g. validating each entry's `base_version` against the fold
-   position before folding).
-4. **fs:// emulator remaining differences** (lower risk): per-instance
+3. **fs:// emulator remaining differences** (lower risk): per-instance
    version-id counters can collide across two instances on one root;
    `list()` etag/version_id pairing. See
    [fs-backend-concurrency.md](fs-backend-concurrency.md).
-5. **Lease-wait tuning as serve options** — done (`--lease-wait`,
+4. **Lease-wait tuning as serve options** — done (`--lease-wait`,
    `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
-6. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
+5. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
    dialect-agnostic serve core.
 
 ## Building hosted, branchable database offerings
@@ -57,6 +49,34 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
+- **Phase N3 — consistency-based WAL folding guard (backlog item 3).**
+  WAL entries now carry their base description (`base_cutoff` = manifest
+  wal_seq at snapshot, `base_pending` = pending [seq, writer] pairs at
+  snapshot). The applier (`apply_wal`) validates each entry before
+  folding: the fold position must match the entry's base version, every
+  base-pending pair must still be in the applied ring, and no
+  same-seq replacement may have been folded in between. A failing entry
+  is tombstoned into a new bounded manifest ring `wal_skipped` (same CAS
+  commit, never folded, wal_seq advances past it); readers, writers, and
+  the pending-set computation all filter skipped pairs. Writers
+  classify their own pair against both rings: found in the applied ring
+  → success (guard-approved fold); found in the skipped ring → delete +
+  `WalSnapshotStale` (retry with a fresh snapshot); the post-PUT check
+  also consults the skipped ring (`WalBaseRejected`, translated to
+  `WalSnapshotStale` at the writer). Legacy entries without base fields
+  fold unguarded (backward compatible). Residual, documented not closed:
+  a writer whose pair-check passes can still be tombstoned later by a
+  cross-process applier in a triple-coincidence window — an asynchronous
+  protocol cannot fully close this without synchronous confirmation.
+  Ring-bound (1024) aging edges are accepted, preferring the safe
+  direction. Also established during investigation: the original CBS
+  predecessor had no WAL at all (lease → local SQLite → block upload →
+  atomic manifest CAS); the fold-consistency problem was introduced by
+  blobsql's Phase-2 WAL, and blob version ids alone cannot reconstruct
+  the pending set at snapshot time — hence entries carry their base
+  description. Verified by 9 new tests in `tests/test_wal.py`; full
+  suite 347 passed; concurrent-writer stability loops 20/20 and 15/15
+  clean.
 - **Phase N1 — fs:// emulator atomicity fix.** The `current` pointer is
   written atomically (temp file + `os.replace`) in `FileSystemBackend
   .put()`/`delete()`; lock-free readers see a complete old-or-new pointer.
