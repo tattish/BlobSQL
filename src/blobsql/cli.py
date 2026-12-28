@@ -126,6 +126,9 @@ def main(argv=None) -> int:
     cp2.add_argument("dbname")
     cp2.add_argument("--at-version", type=int, default=None,
                      help="compact against the chain state at this version (default: tip)")
+    cp2.add_argument("--lease-ttl", type=float, default=300.0,
+                     metavar="SECONDS",
+                     help="compaction lease TTL (default: 300)")
 
     h = sub.add_parser("history", help="show the version chain of a database")
     h.add_argument("dbname")
@@ -163,6 +166,10 @@ def main(argv=None) -> int:
     ap.add_argument("dbname")
     ap.add_argument("--max-entries", type=int, default=1000,
                     help="fold at most N entries this tick (default: 1000)")
+    ap.add_argument("--lease-ttl", type=float, default=300.0,
+                    metavar="SECONDS",
+                    help="applier lease TTL; bounds how long a crashed "
+                         "applier blocks folding (default: 300)")
 
     wl = sub.add_parser("wal-list", help="list pending WAL entries (debug)")
     wl.add_argument("dbname")
@@ -251,6 +258,11 @@ def main(argv=None) -> int:
                    metavar="SECONDS",
                    help="with --wal-sync: seconds a commit waits for its "
                         "fold before failing")
+    s.add_argument("--wal-apply-lease-ttl", type=float, default=300.0,
+                   metavar="SECONDS",
+                   help="with --wal: lease TTL for the background applier; "
+                        "bounds how long a crashed applier blocks folding "
+                        "(default: 300; keep above the longest fold run)")
     s.add_argument("--lease-wait", type=float, default=60.0,
                    metavar="SECONDS",
                    help="Phase 1: seconds to wait for a contested write "
@@ -348,7 +360,8 @@ def main(argv=None) -> int:
         finally:
             conn.close()
     elif args.cmd == "compact":
-        result = container.compact_database(args.dbname, at_version=args.at_version)
+        result = container.compact_database(args.dbname, at_version=args.at_version,
+                                           lease_ttl=args.lease_ttl)
         print(json.dumps(result, indent=2))
     elif args.cmd == "history":
         print(json.dumps(container.history(args.dbname), indent=2))
@@ -381,7 +394,8 @@ def main(argv=None) -> int:
                 break
             _time.sleep(args.interval)
     elif args.cmd == "apply":
-        result = container.apply_wal(args.dbname, max_entries=args.max_entries)
+        result = container.apply_wal(args.dbname, max_entries=args.max_entries,
+                                     lease_ttl=args.lease_ttl)
         print(json.dumps(result, indent=2))
     elif args.cmd == "wal-list":
         pending = container.wal_pending(args.dbname)
@@ -473,7 +487,8 @@ def main(argv=None) -> int:
         port = server.start()
         applier = None
         if args.wal and args.wal_apply_interval > 0:
-            applier = WalApplier(backend, interval=args.wal_apply_interval)
+            applier = WalApplier(backend, interval=args.wal_apply_interval,
+                                 lease_ttl=args.wal_apply_lease_ttl)
             applier.start()
         dbs = ", ".join(backend.list_databases()) or "none"
         print(f"blobsql serve: {args.protocol} on {args.host}:{port} "

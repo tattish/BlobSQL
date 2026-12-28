@@ -17,7 +17,7 @@ import pytest
 
 from blobsql.backends import FileSystemBackend, NotFound
 from blobsql.cache import BlockCache
-from blobsql.engine import Container, WriteConflict
+from blobsql.engine import Container, LeaseError, WriteConflict
 from blobsql.manifest import Manifest
 from blobsql.reader import Reader
 from blobsql.wal import (
@@ -998,3 +998,158 @@ def test_folded_concurrent_writers_no_lost_updates(fs_container, tmp_path):
                                wal_tail=False)
     assert count == N, f"expected {N} rows, got {count}"
     assert total == sum(range(N))
+
+
+# -- Configurable applier/compact lease TTL -----------------------------------
+
+
+def test_apply_wal_lease_ttl_configurable(fs_container):
+    """A crashed applier's lease blocks folding exactly until it expires;
+    the configured TTL is honored and failover then works."""
+    c = fs_container
+    _base_db(c)
+    _wal_insert(c, "app.db", 1)  # one pending entry
+    domain = list(c.stores)[0]
+    # the configured TTL is written into the lease blob
+    lease = c.acquire_lease("app.db", owner="t", ttl=5.0, domains=[domain])
+    raw, _etag = c.store.get(c._lease_key("app.db", domain))
+    expires = json.loads(raw)["expires"]
+    assert 4.0 < expires - time.time() <= 5.0
+    c.release_lease("app.db", lease)
+    # a crashed applier holding a 1s lease blocks folding until expiry
+    lease = c.acquire_lease("app.db", owner="crashed", ttl=1.0,
+                            domains=list(c.stores))
+    with pytest.raises(LeaseError):
+        c.apply_wal("app.db", lease_ttl=5.0)
+    time.sleep(1.1)
+    result = c.apply_wal("app.db", lease_ttl=5.0)
+    assert result["applied"] == 1
+
+
+def test_compact_lease_ttl_configurable(fs_container):
+    """compact_database honors lease_ttl and fails fast on a held lease."""
+    c = fs_container
+    _base_db(c)
+    _wal_insert(c, "app.db", 1)
+    c.apply_wal("app.db")
+    _wal_insert(c, "app.db", 2)
+    c.apply_wal("app.db")  # chain of 3 entries -> compactable
+    lease = c.acquire_lease("app.db", owner="blocker", ttl=60.0,
+                            domains=list(c.stores))
+    try:
+        with pytest.raises(LeaseError):
+            c.compact_database("app.db", lease_ttl=5.0)
+    finally:
+        c.release_lease("app.db", lease)
+    result = c.compact_database("app.db", lease_ttl=5.0)
+    assert result["compacted"] is True
+
+
+# -- Tombstone-rate monitoring -------------------------------------------------
+
+
+def test_skipped_total_counter_and_roundtrip(fs_container):
+    """The cumulative tombstone counter is returned by apply_wal, stored in
+    the manifest, and survives the compose/parse roundtrip."""
+    c = fs_container
+    _base_db(c)
+    m = c._fetch_manifest()
+    tip = m.tip("app.db")
+    _put_crafted_entry(c, "app.db", 100, "wBad", tip.version + 5,
+                       base_cutoff=m.wal_seq,
+                       base_pending=[[10 ** 6, "wGhost"]])
+    r = c.apply_wal("app.db")
+    assert r["skipped"] == 1
+    assert r["skipped_total"] == 1
+    m = c._fetch_manifest()
+    assert m.wal_skipped_total == 1
+    parsed = Manifest.parse(m.compose())
+    assert parsed.wal_skipped_total == 1
+    # a second tombstone increments the cumulative counter
+    _put_crafted_entry(c, "app.db", 101, "wBad2", tip.version + 5,
+                       base_cutoff=m.wal_seq,
+                       base_pending=[[10 ** 6, "wGhost"]])
+    r = c.apply_wal("app.db")
+    assert r["skipped"] == 1
+    assert r["skipped_total"] == 2
+
+
+# -- Guard history: chain-anchored base validation -----------------------------
+
+
+def test_fold_provenance_recorded_and_roundtrips(fs_container):
+    """Folds record (wal_seq, wal_writer) on the chain entry; the manifest
+    roundtrip preserves it (guard evidence that survives ring aging)."""
+    c = fs_container
+    _base_db(c)
+    m = c._fetch_manifest()
+    tip = m.tip("app.db")
+    assert tip.wal_seq == 1
+    assert tip.wal_writer
+    parsed = Manifest.parse(m.compose())
+    ptip = parsed.tip("app.db")
+    assert (ptip.wal_seq, ptip.wal_writer) == (tip.wal_seq, tip.wal_writer)
+
+
+def test_guard_history_survives_ring_aging(fs_container):
+    """Regression for the ring-aging false tombstone: base pairs that aged
+    out of the bounded applied ring remain verifiable via chain provenance,
+    so the entry folds instead of being tombstoned. Pre-fix this exact
+    state produced a false tombstone (reproduced silent loss)."""
+    c = fs_container
+    N = 1100  # > ring bound 1024: the earliest base pairs age out of the ring
+    m = c._fetch_manifest()
+    ns = m.namesize
+    prev = None
+    for i in range(1, N + 1):
+        bid = bytes([i % 251 + 1]) * ns
+        if prev is None:
+            e = m.add_database("app.db", [bid])
+        else:
+            e = m.add_delta("app.db", parentid=prev.dbid, nblocks=1,
+                            overrides={0: bid}, version=i)
+        e.wal_seq = i
+        e.wal_writer = "W"
+        prev = e
+    m.wal_seq = N
+    # ring view after capping: only the newest 1024 pairs remain
+    m.wal_applied = [(i, "W") for i in range(N - 1023, N + 1)]
+    c._commit_manifest(m)
+    # pending entry whose base is the whole chain; the earliest pairs have
+    # aged out of the ring but are recorded on the chain entries
+    base_pending = [[i, "W"] for i in range(1, N + 1)]
+    seq = c.wal_append("app.db", N, 1, full=True,
+                       blocks=[b"\x77" * ns], writer="W",
+                       base_cutoff=0, base_pending=base_pending)
+    assert seq == N + 1
+    result = c.apply_wal("app.db")
+    assert result["applied"] == 1, result
+    assert result["skipped"] == 0, result
+    m = c._fetch_manifest()
+    assert m.tip("app.db").wal_seq == seq
+
+
+def test_guard_same_seq_replacement_still_rejected(fs_container):
+    """Chain-anchored evidence keeps catching same-seq replacement: the
+    base pair (seq, w1) is not folded even though (seq, w2) was - the fold
+    count is preserved, so only the membership check catches it."""
+    c = fs_container
+    _base_db(c)  # version 1, wal_seq 1
+    ns = c._fetch_manifest().namesize
+    seq_x = c.wal_append("app.db", 1, 1, full=True, blocks=[b"\x31" * ns],
+                         writer="w1", base_cutoff=1, base_pending=[])
+    # W snapshots: base_version=2, base_pending=[(seq_x, "w1")]
+    # X's writer retracts and replaces at the same seq
+    c.store.delete(wal_key("app.db", seq_x))
+    seq_y = c.wal_append("app.db", 1, 1, full=True, blocks=[b"\x32" * ns],
+                         writer="w2", base_cutoff=1, base_pending=[])
+    assert seq_y == seq_x
+    r = c.apply_wal("app.db")
+    assert r["applied"] == 1  # the replacement folds
+    # W's entry with the stale base: count preserved, composition wrong
+    seq_e = c.wal_append("app.db", 2, 1, full=True, blocks=[b"\x33" * ns],
+                         writer="wW", base_cutoff=1,
+                         base_pending=[[seq_x, "w1"]])
+    r = c.apply_wal("app.db")
+    assert r["applied"] == 0
+    assert r["skipped"] == 1

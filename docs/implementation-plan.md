@@ -8,9 +8,9 @@ applier, an applier-side consistency guard on folding, and an opt-in
 full-sync mode (`serve --wal-sync`) that acks only after fold; CI is
 green on Python 3.13 with the full suite (no deselected tests); the
 fs:// emulator's pointer tearing is fixed and the multi-writer WAL
-quarantine is lifted. Known reproduced issue in async WAL mode:
-ring-aging false tombstones on tails larger than the ring bound
-(backlog item 3).
+quarantine is lifted. The reproduced ring-aging silent-loss bug (async
+mode, tails larger than the ring bound) is fixed via chain-anchored
+guard evidence, and deep chains no longer hit the recursion limit.
 
 ## Backlog (unordered, future phases)
 
@@ -31,39 +31,23 @@ ring-aging false tombstones on tails larger than the ring bound
    currently lease all domains; the engine supports restricting a session
    to the tables it touches (`WriteSession(tables=...)`). Inferring the
    touched tables from arbitrary client SQL is the open design question.
-3. **Async-mode ring-aging guard fix (reproduced silent loss).** The
-   consistency guard's `folded_pairs` only remembers the newest 1024
-   folds (the bounded rings), so a writer whose pending tail exceeds
-   roughly the ring bound gets its newest entries false-tombstoned at
-   fold time — after its append-time ack returned success (reproduced
-   with a single writer: 2100-entry tail, 100 silent losses). Full-sync
-   mode (completed below) converts this to visible errors for its
-   waiters, but async mode keeps the risk. Fix direction: disposition
-   history beyond the ring bound (e.g. an unbounded/compact all-time
-   tombstone set, so "folded" = `seq <= wal_seq AND never tombstoned`).
-   Repro script: `repro_ring_aging.py` (kept in WSL `~/blobsql-ci`).
-4. **Windowed WAL audit after folding.** A post-fold verification pass
+3. **Windowed WAL audit after folding.** A post-fold verification pass
    over the ring window (newest 1024 applied/skipped pairs + pending
    tail): checks unaccounted processed entries, GC survivors, and
    tombstone rate; with store versioning enabled, also detects
    retract-after-fold and dropped-and-deleted entries (recoverable from
    retained blob versions). Much of the live-blob repair already exists
    as `apply_wal`'s stranded-entry pass and eager GC — the audit
-   formalizes them as checked invariants. Note: the audit cannot see
-   ring-aging tombstones (they sit properly in `wal_skipped`). Full
-   design: [wal-audit.md](wal-audit.md).
-5. **fs:// emulator remaining differences** (lower risk): per-instance
+   formalizes them as checked invariants. Full design:
+   [wal-audit.md](wal-audit.md).
+4. **fs:// emulator remaining differences** (lower risk): per-instance
    version-id counters can collide across two instances on one root;
    `list()` etag/version_id pairing; `list()` reads+md5-hashes every
    file per call (O(n²) WAL append scans on the emulator). See
    [fs-backend-concurrency.md](fs-backend-concurrency.md).
-6. **Deep-chain recursion limit.** Manifest chains deeper than ~1000
-   entries hit Python's recursion limit in `resolve_blocks` during
-   compose (found while reproducing the ring-aging scenario). Fix:
-   iterative resolution or an explicit depth guard.
-7. **Lease-wait tuning as serve options** — done (`--lease-wait`,
+5. **Lease-wait tuning as serve options** — done (`--lease-wait`,
    `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
-8. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
+6. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
    dialect-agnostic serve core.
 
 ## Building hosted, branchable database offerings
@@ -78,6 +62,31 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
+- **Guard-history fix (chain-anchored base validation) + iterative
+  resolve_blocks.** The ring-aging silent-loss bug (reproduced: 2100-entry
+  tail, 100 silent losses in async mode) is fixed at the root: every fold
+  now records its (wal_seq, wal_writer) provenance on the chain entry
+  (manifest WAL extension section, "sources"), and the guard's membership
+  check evaluates base pairs against ring + chain provenance + current-pass
+  folds — so folds that aged out of the bounded ring remain verifiable.
+  The redundant extras check (c) was dropped (provably implied by the
+  position and membership checks). `resolve_blocks` was rewritten
+  iteratively: the recursive version hit Python's recursion limit at chain
+  depth ~1000, which both crashed deep-chain deployments and masked the
+  ring-aging scenario at exactly those depths. Verified end-to-end: the
+  original repro now folds all 2100 entries with zero tombstones at the
+  default recursion limit. Evidence horizon note: compaction retires old
+  chain entries, shrinking verifiable history — base pairs referencing
+  retired folds are rejected (safe direction; writers retry).
+- **Configurable applier/compact lease TTL + tombstone monitoring.**
+  `apply_wal(lease_ttl=...)`, `compact_database(lease_ttl=...)`,
+  `WalApplier(lease_ttl=...)`, CLI `--lease-ttl` (apply/compact) and
+  `--wal-apply-lease-ttl` (serve) — the applier lease was previously
+  hardcoded at 300 s, bounding crash-failover downtime. Monitoring: a
+  cumulative `wal_skipped_total` counter in the manifest (the ring is
+  bounded), returned as `skipped_total` by `apply_wal`, and per-tick
+  `skipped` in `WalApplier.tick()` stats — the tombstone-rate smoke
+  signal for guard rejections.
 - **Full-sync WAL mode (wait-for-fold).** `serve --wal-sync` /
   `WriteSession(consistency="folded")`: a write returns success only
   after its own entry is folded into the manifest (pair in the applied

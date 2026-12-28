@@ -88,14 +88,16 @@ cover the crash windows).
   error for its sync-mode waiter.
 - Full suite: 354 passed.
 
-## Related open items (backlog)
+## Related items (status)
 
-- The **async** mode keeps the ring-aging silent-loss risk (reproduced):
-  the guard's `folded_pairs` only remembers the newest 1024 folds. Fix
-  direction: disposition history beyond the ring bound (e.g. an
-  unbounded/compact all-time tombstone set, so "folded" can be computed
-  as `seq <= wal_seq AND never tombstoned`).
-- Deep chains (>~1000 entries) hit Python's recursion limit in
-  `resolve_blocks` during manifest compose.
+- **Ring-aging guard bug: FIXED** (chain-anchored base validation —
+  folds record (wal_seq, wal_writer) provenance on chain entries; the
+  guard's membership check uses ring + chain + pass evidence). The
+  original repro now folds all entries with zero tombstones. Full-sync
+  mode remains valuable for the multi-writer residual (legitimate guard
+  rejections surface as errors either way, but async acked writers of
+  legitimately-rejected entries still lose silently — wait-for-fold
+  closes that ack gap).
+- **Deep-chain recursion limit: FIXED** (`resolve_blocks` is iterative).
 - fs:// `list()` reads+md5-hashes every file per call (O(n²) WAL append
-  scans on the emulator).
+  scans on the emulator) — open, see implementation-plan.md backlog.

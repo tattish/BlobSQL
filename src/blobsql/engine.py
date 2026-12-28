@@ -558,11 +558,13 @@ class Container:
         return [{"seq": s, "key": k, **e} for s, k, e in pending]
 
     def _wal_guard_ok(self, w: dict, seq: int, version: int,
-                      folded_pairs: set) -> bool:
+                      evidence: set) -> bool:
         """Consistency guard: may the applier fold WAL entry w (at `seq`)
         when the fold position is `version` (the chain version the entry
-        would extend) and `folded_pairs` are the (seq, writer) pairs folded
-        so far (previous passes' ring plus this pass's folds below seq)?
+        would extend) and `evidence` is the set of (seq, writer) pairs
+        verifiably folded so far - the applied ring, the WAL fold
+        provenance recorded on live chain entries (ManifestDb.wal_seq /
+        wal_writer), and this pass's folds below seq?
 
         Entries carrying the base description (base_version / base_cutoff /
         base_pending, written by current writers) fold only when the state
@@ -570,20 +572,27 @@ class Container:
 
         * (a) position: `version` must equal the entry's base_version -
           catches count-level drift (extra or missing folds below seq,
-          including stranded repairs, which the pair checks cannot see);
-        * (b) members: every base_pending pair must already be folded (all
-          base pairs have seq < this entry's seq, so they were processed
-          earlier in this pass or in previous passes) - catches retracted
-          base entries and same-seq replacement, which (a) cannot see;
-        * (c) no extras: no pair folded with base_cutoff < seq' < seq may be
-          outside base_pending (pairs with seq' <= base_cutoff were folded
-          before the writer's snapshot and are part of its base tip).
+          including stranded repairs). The version counter is exact and
+          unbounded, so (a) never ages out.
+        * (b) members: every base_pending pair must be in `evidence` -
+          catches retracted base entries and same-seq replacement, which
+          (a) cannot see (they preserve the fold count). Chain provenance
+          makes this check exact for the whole live chain, so folds that
+          aged out of the bounded applied ring no longer cause false
+          rejections (the ring-aging silent-loss bug).
+
+        The old check (c) (no extras folded in (base_cutoff, seq) outside
+        base_pending) is dropped as redundant: with complete evidence,
+        every (c) rejection implies an (a) or (b) rejection - an extra fold
+        either raises the count above base_version (caught by (a)) or
+        compensates a missing base pair (caught by (b)).
 
         Legacy entries without base_pending fold unguarded (backward
-        compatibility during rolling upgrades). Ring bounds (1024 pairs)
-        mean very old folds age out of `folded_pairs`; that can cause a
-        false tombstone (safe: the writer retracts and retries) but not a
-        false fold, because (a) still pins the position.
+        compatibility during rolling upgrades). Evidence horizon: chain
+        provenance lives on live chain entries, so compaction (which
+        retires old entries) shrinks the verifiable horizon - base pairs
+        referencing retired folds become unverifiable and are rejected
+        (safe direction: the writer retries with a fresh snapshot).
         """
         if "base_pending" not in w:
             return True  # legacy entry: fold unguarded
@@ -591,16 +600,13 @@ class Container:
             return False  # (a) position drift
         base_pending = {(int(s), str(wr))
                         for s, wr in (w.get("base_pending") or [])}
-        if not base_pending <= folded_pairs:
+        if not base_pending <= evidence:
             return False  # (b) a base entry was retracted or replaced
-        base_cutoff = int(w.get("base_cutoff", 0))
-        for s2, w2 in folded_pairs:
-            if base_cutoff < s2 < seq and (s2, w2) not in base_pending:
-                return False  # (c) an entry outside the base was folded
         return True
 
     def apply_wal(self, db_name: str, *,
-                  max_entries: int = 1000) -> dict:
+                  max_entries: int = 1000,
+                  lease_ttl: float = DEFAULT_LEASE_TTL) -> dict:
         """Serverless applier: fold pending WAL entries into the manifest.
 
         Ephemeral, lease-holding job - safe to invoke from a function, cron,
@@ -641,7 +647,7 @@ class Container:
         """
         with self._lock:
             lease = self.acquire_lease(db_name, owner=f"apply:{os.getpid()}",
-                                       ttl=DEFAULT_LEASE_TTL,
+                                       ttl=lease_ttl,
                                        domains=list(self.stores))
             try:
                 attempts = 0
@@ -653,6 +659,14 @@ class Container:
                     cutoff = manifest.wal_seq
                     applied_ring = manifest.wal_applied_set()
                     skipped_ring = manifest.wal_skipped_set()
+                    # Guard evidence: pairs verifiably folded so far - the
+                    # applied ring plus the WAL fold provenance recorded on
+                    # live chain entries (survives ring aging; see
+                    # _wal_guard_ok). This pass's folds are added below.
+                    evidence = set(applied_ring)
+                    evidence |= {(db.wal_seq, db.wal_writer)
+                                 for db in manifest.entries(db_name)
+                                 if db.wal_seq is not None}
                     # all listed entries needing a fold: seq > wal_seq, plus
                     # stranded ones (seq <= wal_seq but not in the ring).
                     # With seq-only keys, each seq maps to exactly one entry
@@ -689,6 +703,7 @@ class Container:
                         todo.append((seq, info.key, entry))
                     if not todo:
                         return {"applied": 0, "wal_seq": cutoff, "skipped": 0,
+                                "skipped_total": manifest.wal_skipped_total,
                                 "reason": "nothing pending"}
                     todo.sort(key=lambda t: t[0])
                     batch = todo[:max_entries]
@@ -701,7 +716,6 @@ class Container:
                     last_seq = cutoff
                     new_ring = list(manifest.wal_applied)
                     new_skipped = list(manifest.wal_skipped)
-                    folded_pairs = set(new_ring)
                     # effective image: committed tip blocks + pending tail
                     # folded in memory. Writers compute their entries
                     # against the effective state, so a delta's overrides
@@ -720,7 +734,7 @@ class Container:
                         writer = w.get("writer", "")
                         last_seq = max(last_seq, seq)
                         if not self._wal_guard_ok(w, seq, version,
-                                                  folded_pairs):
+                                                  evidence):
                             # consistency guard: the state at this seq no
                             # longer matches the writer's base. Tombstone
                             # instead of folding - a stale-based fold would
@@ -810,12 +824,17 @@ class Container:
                             eff_domains = eff_domains[:w["nblocks"]]
                             parentid = entry.dbid
                             tip = entry
+                        # record WAL fold provenance on the new chain entry:
+                        # positive guard evidence that survives ring aging
+                        tip.wal_seq = seq
+                        tip.wal_writer = writer
                         new_ring.append((seq, writer))
-                        folded_pairs.add((seq, writer))
+                        evidence.add((seq, writer))
                         applied += 1
                     manifest.wal_seq = last_seq
                     manifest.wal_applied = new_ring[-1024:]
                     manifest.wal_skipped = new_skipped[-1024:]
+                    manifest.wal_skipped_total += rejected
                     try:
                         self._commit_manifest(manifest)
                         break
@@ -835,7 +854,8 @@ class Container:
                     except Exception:
                         pass
                 return {"applied": applied, "wal_seq": last_seq,
-                        "skipped": rejected, "gc_wal_entries": gc}
+                        "skipped": rejected, "gc_wal_entries": gc,
+                        "skipped_total": manifest.wal_skipped_total}
             finally:
                 try:
                     self.release_lease(db_name, lease)
@@ -1111,7 +1131,8 @@ class Container:
         return out
 
     def compact_database(self, db_name: str, at_version: int | None = None,
-                         min_age_seconds: float = 0.0) -> dict:
+                         min_age_seconds: float = 0.0,
+                         lease_ttl: float = DEFAULT_LEASE_TTL) -> dict:
         """Serverless compaction of a delta chain.
 
         Runs as an ephemeral, lease-holding job (safe to invoke from a
@@ -1132,7 +1153,7 @@ class Container:
         """
         with self._lock:
             lease = self.acquire_lease(db_name, owner=f"compact:{os.getpid()}",
-                                       ttl=DEFAULT_LEASE_TTL,
+                                       ttl=lease_ttl,
                                        domains=list(self.stores))
             try:
                 manifest = self._fetch_manifest()

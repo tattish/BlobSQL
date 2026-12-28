@@ -294,3 +294,24 @@ def test_wal_sync_autocommit_write_folded_before_ack(tmp_path):
             client.close()
     finally:
         server.stop()
+
+
+def test_wal_applier_stats_include_skipped(tmp_path):
+    """WalApplier.tick surfaces the tombstone count - the smoke signal for
+    guard rejections - and honors the configured lease TTL."""
+    from blobsql.wal import make_wal_entry, serialize_wal_entry, wal_key
+    c = _seed_container(tmp_path)
+    backend = Backend(c, str(tmp_path / "snaps"), auth="trust", wal=True)
+    m = c._fetch_manifest()
+    tip = m.tip("testdb")
+    # an entry the guard will reject (drifted base_version + bogus base pair)
+    entry = make_wal_entry(10 ** 6, "wBad", tip.version + 5, 1, full=True,
+                           blocks=[b"\x61" * 32], base_cutoff=m.wal_seq,
+                           base_pending=[[10 ** 6 - 1, "wGhost"]])
+    c.store.put(wal_key("testdb", 10 ** 6), serialize_wal_entry(entry))
+    applier = WalApplier(backend, interval=60.0, lease_ttl=5.0)
+    assert applier.lease_ttl == 5.0
+    stats = applier.tick()
+    assert stats["skipped"] == 1
+    assert stats["applied"] == 0
+    assert stats["errors"] == 0

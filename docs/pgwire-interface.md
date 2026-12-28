@@ -82,7 +82,15 @@ blobsql --store fs:///data/app serve --wal --port 5432
 #   that keeps losing the snapshot race; default 10)
 #          --wal-sync (full-sync mode: ack only after fold, see below)
 #          --wal-sync-timeout SECONDS (default 30)
+#          --wal-apply-lease-ttl SECONDS (applier lease TTL, default 300;
+#   bounds how long a crashed applier blocks folding)
 ```
+
+Tombstone-rate monitoring: `blobsql apply` output carries `skipped`
+(per-tick guard rejections) and `skipped_total` (cumulative counter in
+the manifest); `WalApplier.tick()` stats carry per-tick `skipped`. A
+sustained nonzero rate is the smoke signal that bases are going stale
+under your workload.
 
 **Full-sync mode (`--wal-sync`)**: a write returns success only after
 its own WAL entry is **folded into the manifest** (its `(seq, writer)`

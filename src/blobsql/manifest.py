@@ -61,6 +61,15 @@ class ManifestDb:
     # per-block storage domains (multi-account containers); empty for
     # single-domain containers (everything is on "default")
     domains: list[str] = field(default_factory=list)
+    # WAL fold provenance (Phase 2 hardening): the (seq, writer) pair this
+    # chain entry was folded from, if it was a WAL fold. Positive evidence
+    # for the applier's consistency guard: a base pair is verifiably folded
+    # iff some live chain entry carries its (wal_seq, wal_writer) - this
+    # survives the bounded applied ring aging out. Serialized in the WAL
+    # extension section ("sources"); None for Phase-1 commits and pre-field
+    # manifests.
+    wal_seq: int | None = None
+    wal_writer: str | None = None
 
 
 @dataclass
@@ -92,6 +101,9 @@ class Manifest:
     wal_seq: int = 0
     wal_applied: list = field(default_factory=list)
     wal_skipped: list = field(default_factory=list)
+    # Cumulative tombstone counter (monotonic; the wal_skipped ring above is
+    # bounded, so this is the true total for monitoring tombstone rate).
+    wal_skipped_total: int = 0
 
     def wal_applied_set(self) -> set:
         return set((s, w) for s, w in self.wal_applied)
@@ -267,12 +279,18 @@ class Manifest:
             blob = json.dumps(domains, separators=(",", ":")).encode("utf-8")
             out += _DOMAINS_MARKER + struct.pack(">I", len(blob)) + blob
         # WAL state (Phase 2): last applied seq + the applied/skipped rings;
-        # omitted when wal_seq is 0 (Phase 1 manifests stay byte-identical)
+        # omitted when wal_seq is 0 (Phase 1 manifests stay byte-identical).
+        # "sources" records the WAL fold provenance of chain entries (guard
+        # evidence); "skipped_total" is the cumulative tombstone counter.
         if self.wal_seq:
             blob = json.dumps(
                 {"seq": self.wal_seq,
                  "applied": [[s, w] for s, w in self.wal_applied[-1024:]],
-                 "skipped": [[s, w] for s, w in self.wal_skipped[-1024:]]},
+                 "skipped": [[s, w] for s, w in self.wal_skipped[-1024:]],
+                 "skipped_total": self.wal_skipped_total,
+                 "sources": [[db.dbid, db.wal_seq, db.wal_writer]
+                             for db in self.databases
+                             if db.wal_seq is not None]},
                 separators=(",", ":")).encode("utf-8")
             out += _WAL_SEQ_MARKER + struct.pack(">I", len(blob)) + blob
         return bytes(out)
@@ -346,6 +364,8 @@ class Manifest:
         wal_seq = 0
         wal_applied: list = []
         wal_skipped: list = []
+        wal_skipped_total = 0
+        wal_sources: dict[int, tuple[int, str]] = {}
         if data[p:p + 5] == _WAL_SEQ_MARKER:
             wlen = struct.unpack(">I", data[p + 5: p + 9])[0]
             blob = data[p + 9: p + 9 + wlen]
@@ -355,12 +375,20 @@ class Manifest:
                            for s, w in wobj.get("applied", [])]
             wal_skipped = [(int(s), str(w))
                            for s, w in wobj.get("skipped", [])]
+            wal_skipped_total = int(wobj.get("skipped_total", 0))
+            for dbid, s, w in wobj.get("sources", []):
+                wal_sources[int(dbid)] = (int(s), str(w))
+        for db in dbs:
+            src = wal_sources.get(db.dbid)
+            if src is not None:
+                db.wal_seq, db.wal_writer = src
         return cls(blocksize=blocksize, namesize=namesize, max_dbid=max_dbid,
                    databases=dbs, delete_list=deletes, etag=etag,
                    version_id=version_id,
                    routing_version_id=routing_version_id,
                    wal_seq=wal_seq, wal_applied=wal_applied,
-                   wal_skipped=wal_skipped)
+                   wal_skipped=wal_skipped,
+                   wal_skipped_total=wal_skipped_total)
 
 
 def resolve_blocks(manifest: Manifest, db: ManifestDb) -> list[bytes]:
@@ -371,22 +399,39 @@ def resolve_blocks(manifest: Manifest, db: ManifestDb) -> list[bytes]:
     (in-memory layers created by delta writes), or (b) the parent image with
     the sparse overrides applied (layers parsed from a serialized manifest,
     where `blocks` holds empty placeholders).
+
+    Iterative over the parent chain: chain depth is not bounded by Python's
+    recursion limit (the recursive version raised RecursionError on chains
+    deeper than ~1000 during compose, which masked the ring-aging guard
+    scenario at exactly those depths).
     """
-    if db.parentid == 0:
-        return list(db.blocks)
-    parent = manifest.find_by_id(db.parentid)
-    base = resolve_blocks(manifest, parent) if parent else []
-    while len(base) < len(db.blocks):
-        base.append(b"")
-    base = base[: len(db.blocks)]
-    # materialized image: overrides that match the materialized blocks are
-    # redundant; only apply sparse overrides onto placeholder slots
-    materialized = bool(db.blocks) and not any(not b for b in db.blocks)
-    if materialized:
-        return list(db.blocks)
-    for off, blkid in db.overrides.items():
-        if 0 <= off < len(base):
-            base[off] = blkid
+    # collect the chain from db up to the root (or a missing parent)
+    chain = []
+    cur: ManifestDb | None = db
+    while cur is not None and cur.parentid != 0:
+        chain.append(cur)
+        cur = manifest.find_by_id(cur.parentid)
+    if cur is not None:
+        chain.append(cur)  # the root (parentid == 0)
+    # resolve from the root down; a missing parent resolves to []
+    base: list[bytes] = []
+    for layer in reversed(chain):
+        if layer.parentid == 0:
+            base = list(layer.blocks)
+            continue
+        while len(base) < len(layer.blocks):
+            base.append(b"")
+        base = base[: len(layer.blocks)]
+        # materialized image: overrides that match the materialized blocks
+        # are redundant; only apply sparse overrides onto placeholder slots
+        materialized = (bool(layer.blocks)
+                        and not any(not b for b in layer.blocks))
+        if materialized:
+            base = list(layer.blocks)
+            continue
+        for off, blkid in layer.overrides.items():
+            if 0 <= off < len(base):
+                base[off] = blkid
     return base
 
 

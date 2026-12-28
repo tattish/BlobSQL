@@ -56,7 +56,8 @@ import traceback
 from dataclasses import dataclass, field
 
 from ..backends import StorageError, store_from_uri
-from ..engine import (Container, LeaseError, ManifestError, WriteConflict,
+from ..engine import (Container, DEFAULT_LEASE_TTL, LeaseError,
+                      ManifestError, WriteConflict,
                       open_container)
 from ..reader import Reader
 from ..writer import WalSnapshotStale, WriteSession
@@ -1405,17 +1406,24 @@ class WalApplier:
     are skipped without taking a lease.
     """
 
-    def __init__(self, backend: Backend, interval: float = 2.0):
+    def __init__(self, backend: Backend, interval: float = 2.0,
+                 lease_ttl: float = DEFAULT_LEASE_TTL):
         if interval <= 0:
             raise ValueError("wal apply interval must be positive")
         self.backend = backend
         self.interval = interval
+        self.lease_ttl = lease_ttl
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def tick(self) -> dict:
-        """One applier pass over every known database; returns stats."""
-        stats = {"databases": 0, "applied": 0, "errors": 0}
+        """One applier pass over every known database; returns stats.
+
+        ``skipped`` is the tombstone count for this tick - the smoke signal
+        for guard rejections (see docs/wal-sync-mode.md); a sustained
+        nonzero rate means bases are going stale under your workload.
+        """
+        stats = {"databases": 0, "applied": 0, "skipped": 0, "errors": 0}
         for container in self.backend.router.containers():
             try:
                 container.refresh_if_changed()
@@ -1429,8 +1437,10 @@ class WalApplier:
                 try:
                     if not container.wal_pending(db_name):
                         continue  # idle: no lease taken
-                    result = container.apply_wal(db_name)
+                    result = container.apply_wal(db_name,
+                                                 lease_ttl=self.lease_ttl)
                     stats["applied"] += result.get("applied", 0)
+                    stats["skipped"] += result.get("skipped", 0)
                 except LeaseError:
                     pass  # another applier holds the lease; next tick
                 except Exception:
