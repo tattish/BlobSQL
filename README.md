@@ -1,11 +1,14 @@
 # blobsql
 
-A serverless SQLite database engine on cloud object storage, in the
-Cloud Backed SQLite (CBS) format. Storage backends: any S3-compatible
-endpoint (Hetzner, OVHcloud, Scaleway, Exoscale, ...), Azure Blob Storage,
-Google Cloud Storage, or a local directory for development. All backends
-are stdlib-only Python with their own wire-format signers; changing provider
-is a configuration change only.
+A multiprotocol SQL engine on cloud object storage, based on the Cloud
+Backed SQLite (CBS) format. Two protocols against the same store: the
+SQLite CLI and Python API, and the PostgreSQL wire protocol (`blobsql
+serve`) with hosted instances and copy-on-write database branching.
+Storage backends: any S3-compatible endpoint (Hetzner, OVHcloud,
+Scaleway, Exoscale, ...), Azure Blob Storage, Google Cloud Storage, or a
+local directory for development. All backends are stdlib-only Python with
+their own wire-format signers; changing provider is a configuration change
+only.
 
 ## Design
 
