@@ -213,7 +213,7 @@ losing committed data.
 
 ```
 blobsql --store fs:///data/app serve --port 5432 --auth scram --user app --password secret
-# instance mode: each lakebase instance is its own container; branches are
+# instance mode: each instance is its own container; branches are
 # databases within it (forked with `blobsql copy`, copy-on-write):
 blobsql serve --instances instances.json --users users.json --auth scram
 # connect with dbname "app" (the instance's main database) or "app/branch1"
@@ -231,8 +231,10 @@ DuckDB (ATTACH over trust and SCRAM).
 Full design and the supported-functionality list:
 [docs/pgwire-interface.md](docs/pgwire-interface.md).
 Next implementation phases (emulator atomicity fix, WAL-based write
-process through `serve`, Saman Lakebase redesign):
+process through `serve`):
 [docs/implementation-plan.md](docs/implementation-plan.md).
+Building hosted, branchable database instances on blobsql:
+[docs/instances-and-branching.md](docs/instances-and-branching.md).
 
 ## License
 

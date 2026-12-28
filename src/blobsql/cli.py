@@ -204,7 +204,7 @@ def main(argv=None) -> int:
     s.add_argument("--instances", default=None,
                    help="JSON file (or \"instances\" config key) mapping "
                         "instance names to store URIs - instance mode: each "
-                        "lakebase instance is its own container; database "
+                        "instance is its own container; database "
                         "'instance' routes to its main database, "
                         "'instance/branch' to the branch database")
     s.add_argument("--store-root", default=None,
@@ -404,7 +404,7 @@ def main(argv=None) -> int:
             backend = Backend(container, snapdir, auth=args.auth, users=users,
                               default_password=default_password)
         else:
-            # instance mode: each lakebase instance is its own container
+            # instance mode: each instance is its own container
             cache_root = (args.cache or _cfg.get("cache")
                           or tempfile.mkdtemp(prefix="blobsql-serve-cache-"))
             if store_root:

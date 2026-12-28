@@ -54,22 +54,15 @@ multi-writer concurrency through the wire protocol.
    this phase is about *non-serialized* concurrency. Mind the fs://
    emulator noise until Phase N1 lands.
 
-## Phase N3 — Saman Lakebase redesign on blobsql (P4)
+## Building hosted, branchable database offerings
 
-**Work:**
-
-1. Instance lifecycle through the blobsql API: create a container per
-   lakebase instance, fork branches individually with `copy_database`
-   (copy-on-write), delete/cleanup.
-2. Synced tables become plain tables; catalog registration becomes
-   DuckDB `ATTACH ... (TYPE postgres)` (verified working over trust and
-   SCRAM-SHA-256 with DuckDB 2.0.1); console operations become wire SQL.
-3. Compatibility suite in Saman covering the supported-functionality list
-   in [pgwire-interface.md](pgwire-interface.md).
-4. Deployment shape: the single-machine control plane launches
-   `blobsql serve` with a config file (`instances`, `users`, `cache` keys)
-   — ephemeral, startup-injected configuration; the server holds no
-   authoritative state.
+Integrating projects implement their changes on their own side, pointing
+at this repository. The capability they build on — instance = own
+container, branch = database within it (copy-on-write fork), timepoint
+reads, wire routing (`instance` / `instance/branch`), per-branch access
+grants — is documented in
+[instances-and-branching.md](instances-and-branching.md); the wire-facing
+subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
@@ -82,5 +75,5 @@ multi-writer concurrency through the wire protocol.
 - Verified clients: psycopg3 3.3.11 and DuckDB 2.0.1 (ATTACH over trust
   and SCRAM); multi-writer through the wire verified (lease-serialized,
   within and across server processes, no lost updates).
-- CI on Python 3.13 (Saman's version); documentation: pgwire-interface.md,
-  fs-backend-concurrency.md, this plan.
+- CI on Python 3.13; documentation: pgwire-interface.md,
+  fs-backend-concurrency.md, instances-and-branching.md, this plan.

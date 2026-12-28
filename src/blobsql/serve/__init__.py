@@ -21,7 +21,7 @@ The core is dialect-agnostic so further frontends (MongoDB wire protocol,
   supplies a handler class ``handler(sock, backend)`` with a ``run()``
   method implementing its handshake and message loop.
 
-Routing topologies (lakebase model: an instance is its own container,
+Routing topologies (instance model: an instance is its own container,
 a branch is a database within the instance container):
 
 * single-container mode (legacy): one container; the client-visible
@@ -72,10 +72,10 @@ TX_KEYWORDS = TX_BEGIN | TX_COMMIT | {"ROLLBACK", "SAVEPOINT", "RELEASE"}
 # Keywords that route a simple-protocol batch to per-statement dispatch.
 DISPATCH_KEYWORDS = TX_KEYWORDS | {"DISCARD"}
 
-# Single-writer topology (Saman control planes are single machines): a
-# connection may hold the write lease for a whole BEGIN..COMMIT span, so
-# explicit-transaction sessions get a generous TTL instead of contention
-# handling.
+# Explicit-transaction sessions may hold the write lease for a whole
+# BEGIN..COMMIT span, so they get a generous TTL instead of contention
+# handling (defaults lean single-writer; competitors wait on the lease up
+# to lease_wait, then fail with 55P03).
 TX_LEASE_TTL = 3600.0
 
 
@@ -417,7 +417,7 @@ def rewrite_sql(sql: str) -> str:
 class ResolvedDatabase:
     """A client-visible database name resolved to a blobsql database.
 
-    container: the blobsql container (a lakebase instance in instance mode).
+    container: the blobsql container (an instance in instance mode).
     db_name: the blobsql database name inside the container.
     wire_name: the client-visible name (startup packet ``database``).
     scope: stable per-instance key; the Backend uses it for per-instance
@@ -653,7 +653,7 @@ class Backend:
 
     Routing: either a single ``container`` (legacy mode: the client-visible
     database name is the blobsql database name inside it) or a ``router``
-    (instance mode: each lakebase instance is its own container,
+    (instance mode: each instance is its own container,
     ``instance`` -> its ``main`` database, ``instance/branch`` -> the
     ``branch`` database). ``snapshot_dir`` is the root for materialized
     read snapshots; instance mode adds a per-instance subdirectory

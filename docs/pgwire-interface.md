@@ -2,9 +2,9 @@
 
 `blobsql serve` exposes blobsql databases over the PostgreSQL wire protocol
 v3, so standard PostgreSQL clients — psycopg3, DuckDB's postgres extension,
-psql — can connect and query. The primary consumer is Saman's Lakebase,
-which is redesigned to run on blobsql (each lakebase instance = one blobsql
-container).
+psql — can connect and query. It also provides an instance/branch model
+(below) for building hosted, branchable database offerings on top of
+blobsql — see [instances-and-branching.md](instances-and-branching.md).
 
 ## Goals and constraints
 
@@ -23,14 +23,15 @@ container).
   and then fail cleanly with `55P03` — no lost updates. Verified with
   concurrent clients through the wire, both within one server process and
   across two server processes on the same store, with the ground truth
-  read directly from the store. Saman's control planes are single
-  machines, which is why the defaults lean single-writer (an explicit
+  read directly from the store. Single-machine deployments are common,
+  which is why the defaults lean single-writer (an explicit
   transaction holds the lease for its whole BEGIN..COMMIT span, TTL
   3600 s). Non-serialized concurrency (WAL-mode appends in the server,
   tablespace-aware leasing, lease-wait tuning, more extensive
   multi-writer testing) is long-term backlog.
-- **Only the features needed now.** The compatibility suite lives in Saman;
-  this doc lists what is implemented and what is deliberately not.
+- **Only the features needed now.** The compatibility suite lives with
+  the consuming project; this doc lists what is implemented and what is
+  deliberately not.
 - **Dialect-agnostic core.** The serve package is split so further
   frontends (e.g. a MongoDB wire protocol) can be added without touching
   the execution engine.
@@ -62,9 +63,9 @@ block cache); writes run on the serverless write path with
 `consistency="strong"` (a committed write is visible to a fresh poll before
 the commit returns, so the next connection sees it).
 
-## Instance model (lakebase mapping)
+## Instance model (hosted, branchable databases)
 
-- **Instance = own blobsql container.** Each lakebase instance gets its own
+- **Instance = own blobsql container.** Each instance gets its own
   store + manifest, inheriting the manifest version chain, container
   timepoints (`poll_at`), and multiversion blocks as designed.
 - **Branch = database within the instance's container**, forked with
