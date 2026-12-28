@@ -4,9 +4,12 @@ The ordered backlog, written as the plan for the next implementation
 phases. Current state: the PostgreSQL wire interface (pgwire) is shipped
 and documented ([pgwire-interface.md](pgwire-interface.md)), including
 WAL-mode writes through the wire (`serve --wal`) with a background
-applier, an applier-side consistency guard on folding, and an opt-in
-full-sync mode (`serve --wal-sync`) that acks only after fold; CI is
-green on Python 3.13 with the full suite (no deselected tests); the
+applier, an applier-side consistency guard on folding, an opt-in
+full-sync mode (`serve --wal-sync`) that acks only after fold, and
+per-request consistency through the wire via the `synchronous_commit` GUC
+(PostgreSQL semantics; the full write path and all consistency settings
+are documented in [write-path-consistency.md](write-path-consistency.md));
+CI is green on Python 3.13 with the full suite (no deselected tests); the
 fs:// emulator's pointer tearing is fixed and the multi-writer WAL
 quarantine is lifted. The reproduced ring-aging silent-loss bug (async
 mode, tails larger than the ring bound) is fixed via chain-anchored
@@ -62,6 +65,24 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
+- **Per-request consistency through the wire (`synchronous_commit` GUC).**
+  `SET`/`SET LOCAL`/`SET SESSION`/`SHOW`/`RESET` for `synchronous_commit`
+  with PostgreSQL semantics (bare SET in a transaction = LOCAL; SET LOCAL
+  outside a transaction = no-op; the value is read at COMMIT time; the
+  connection default derives from `--wal-sync`: `remote_apply`, else
+  `on`). Mapping: WAL mode — `off`/`local` → `eventual`, `on`/
+  `remote_write` → `strong`, `remote_apply` → `folded`; Phase 1 —
+  `off`/`local` → `eventual`, everything else → `strong` (Phase-1 commits
+  are manifest CAS, folded by construction). All wire write paths
+  (autocommit batches, COPY, explicit-transaction COMMIT) take their
+  consistency from the connection's current GUC value; invalid values and
+  unknown parameters are `22023`, malformed SET syntax `42601`. SET/SHOW/
+  RESET are dispatched before the SQL rewrites so simple-protocol batches
+  cannot bypass them. The full write path × consistency matrix, ack
+  points, failure mechanisms, and monitoring are documented in
+  [write-path-consistency.md](write-path-consistency.md). Verified by 6
+  new tests in `tests/test_serve_wal.py` (17 total); full suite 367
+  passed; concurrent-test stability loops 10/10 clean.
 - **Guard-history fix (chain-anchored base validation) + iterative
   resolve_blocks.** The ring-aging silent-loss bug (reproduced: 2100-entry
   tail, 100 silent losses in async mode) is fixed at the root: every fold

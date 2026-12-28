@@ -188,6 +188,10 @@ pending entries into the manifest in batches with one CAS commit.
   (pair in the applied ring) — success implies permanent, closing the
   append-to-fold ack gap; guard rejections surface as visible, retryable
   errors. Costs one fold pass of latency per commit.
+* Consistency is tunable per write — `consistency=...` in the Python API,
+  `--consistency` on the CLI, and the `synchronous_commit` GUC through the
+  wire (PostgreSQL semantics, per request). Ack points, guarantees, and
+  failure mechanisms: [docs/write-path-consistency.md](docs/write-path-consistency.md).
 * Phase 1 and Phase 2 interop freely: WAL writes build on Phase 1 commits
   and vice versa.
 * Any number of concurrent readers. Readers poll the manifest (cheap GET,
@@ -250,11 +254,17 @@ branch = database within it (no cross-instance branching); schemas
 flattened to `public`; SCRAM-SHA-256 auth with ephemeral startup-injected
 user config and per-database CONNECT grants; simple + extended query
 protocols, explicit transactions, COPY IN/OUT (text + binary), and a
-pg_catalog/information_schema emulation subset. Verified with psycopg3 and
-DuckDB (ATTACH over trust and SCRAM).
+pg_catalog/information_schema emulation subset; per-request write
+consistency via the `synchronous_commit` GUC (`SET`/`SET LOCAL`/`SHOW`/
+`RESET`, PostgreSQL semantics — `--wal-sync` sets the connection default to
+`remote_apply`). Verified with psycopg3 and DuckDB (ATTACH over trust and
+SCRAM).
 
 Full design and the supported-functionality list:
 [docs/pgwire-interface.md](docs/pgwire-interface.md).
+The full write path and the consistency settings (ack points, guarantees,
+failure mechanisms, monitoring):
+[docs/write-path-consistency.md](docs/write-path-consistency.md).
 Backlog for the next implementation phases:
 [docs/implementation-plan.md](docs/implementation-plan.md).
 Building hosted, branchable database instances on blobsql:

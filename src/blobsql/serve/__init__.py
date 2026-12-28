@@ -74,7 +74,9 @@ TX_BEGIN = {"BEGIN", "START"}
 TX_COMMIT = {"COMMIT", "END"}
 TX_KEYWORDS = TX_BEGIN | TX_COMMIT | {"ROLLBACK", "SAVEPOINT", "RELEASE"}
 # Keywords that route a simple-protocol batch to per-statement dispatch.
-DISPATCH_KEYWORDS = TX_KEYWORDS | {"DISCARD"}
+# SET/SHOW/RESET are included so the synchronous_commit GUC is handled by
+# the backend (not passed to SQLite) on both the simple and extended paths.
+DISPATCH_KEYWORDS = TX_KEYWORDS | {"DISCARD", "SET", "SHOW", "RESET"}
 
 # Explicit-transaction sessions may hold the write lease for a whole
 # BEGIN..COMMIT span, so they get a generous TTL instead of contention
@@ -91,6 +93,14 @@ class ServeError(Exception):
 
 class UnsupportedStatement(ServeError):
     sqlstate = "0A000"
+
+
+class InvalidParameterValue(ServeError):
+    sqlstate = "22023"
+
+
+class InvalidStatementSyntax(ServeError):
+    sqlstate = "42601"
 
 
 class UnknownDatabase(ServeError):
@@ -165,6 +175,41 @@ def lead_words(sql: str, n: int = 2) -> list[str]:
 def first_keyword(sql: str) -> str:
     words = lead_words(sql, 1)
     return words[0] if words else ""
+
+
+# -- synchronous_commit GUC (per-request consistency through the wire) ---------
+#
+# PostgreSQL spelling and semantics; mapped to blobsql write-path consistency
+# levels (see docs/write-path-consistency.md):
+#   off / local      -> "eventual": ack after the WAL append PUT (WAL mode)
+#                       or after the manifest CAS without read-back (Phase 1)
+#   on / remote_write -> "strong": read-back verification of the durable
+#                       write (the default)
+#   remote_apply     -> "folded" (WAL mode): ack only after the entry is
+#                       folded into the manifest; in Phase 1 every commit is
+#                       already a manifest CAS, so this maps to "strong".
+_SYNCHRONOUS_COMMIT_VALUES = {"off", "local", "on", "remote_write",
+                              "remote_apply"}
+_SET_GUC_RE = re.compile(
+    r"^\s*SET\s+(?:(SESSION|LOCAL)\s+)?(\w+)\s*(?:=|TO)\s*(.+?)\s*;?\s*$",
+    re.I | re.S)
+_SHOW_GUC_RE = re.compile(r"^\s*SHOW\s+(\w+)\s*;?\s*$", re.I | re.S)
+_RESET_GUC_RE = re.compile(r"^\s*RESET\s+(\w+)\s*;?\s*$", re.I | re.S)
+
+
+def _guc_to_consistency(value: str, wal: bool) -> str:
+    """Map a synchronous_commit GUC value to a WriteSession consistency."""
+    if wal:
+        if value == "remote_apply":
+            return "folded"
+        if value in ("on", "remote_write"):
+            return "strong"
+        return "eventual"  # off, local
+    # Phase 1: every commit is already a manifest CAS (folded by
+    # construction); the levels only control the read-back wait.
+    if value in ("on", "remote_write", "remote_apply"):
+        return "strong"
+    return "eventual"
 
 
 def split_statements(sql: str) -> list[str]:
@@ -650,6 +695,12 @@ class ConnectionState:
         self.tx: WriteSession | None = None
         self.tx_conn: sqlite3.Connection | None = None
         self.tx_failed = False
+        # synchronous_commit GUC: session default (derived from the
+        # backend's wal_sync flag) plus a SET LOCAL override for the
+        # current transaction. Read at COMMIT time, as in PostgreSQL.
+        self.synchronous_commit = ("remote_apply" if backend.wal_sync
+                                   else "on")
+        self.tx_synchronous_commit: str | None = None
 
     @property
     def in_tx(self) -> bool:
@@ -746,12 +797,73 @@ class Backend:
         self.lease_wait = lease_wait
         self.tx_lease_ttl = tx_lease_ttl
 
-    @property
-    def _write_consistency(self) -> str:
-        """Consistency level for WAL write sessions: "folded" in full-sync
-        mode (success only after the entry is folded into the manifest),
-        "strong" otherwise (read-your-writes via entry read-back)."""
-        return "folded" if self.wal_sync else "strong"
+    def _guc_value(self, state: "ConnectionState") -> str:
+        """Effective synchronous_commit value: the SET LOCAL override when
+        inside a transaction, else the session value."""
+        if state.in_tx and state.tx_synchronous_commit is not None:
+            return state.tx_synchronous_commit
+        return state.synchronous_commit
+
+    def _consistency_for(self, state: "ConnectionState") -> str:
+        """WriteSession consistency for this connection's current GUC
+        value, mapped through the active write mode (WAL vs Phase 1)."""
+        return _guc_to_consistency(self._guc_value(state), self.wal)
+
+    def _handle_guc(self, state: "ConnectionState", sql: str,
+                    keyword: str) -> Result:
+        """SET / SHOW / RESET for the synchronous_commit GUC.
+
+        Semantics follow PostgreSQL: bare SET inside a transaction behaves
+        like SET LOCAL (transaction-scoped); SET SESSION is session-wide;
+        SET LOCAL outside a transaction is a no-op (PG emits a warning).
+        The value is read at COMMIT time, so SET LOCAL inside a transaction
+        controls that transaction's commit consistency.
+        """
+        if keyword == "SHOW":
+            m = _SHOW_GUC_RE.match(sql)
+            name = m.group(1) if m else ""
+            if name.lower() != "synchronous_commit":
+                raise InvalidParameterValue(
+                    f"unrecognized configuration parameter \"{name}\"")
+            return Result(columns=["synchronous_commit"],
+                          rows=[(self._guc_value(state),)],
+                          tag="SHOW", keyword=keyword)
+        if keyword == "RESET":
+            m = _RESET_GUC_RE.match(sql)
+            name = m.group(1) if m else ""
+            if name.lower() != "synchronous_commit":
+                raise InvalidParameterValue(
+                    f"unrecognized configuration parameter \"{name}\"")
+            default = "remote_apply" if self.wal_sync else "on"
+            if state.in_tx:
+                state.tx_synchronous_commit = None
+            state.synchronous_commit = default
+            return Result(tag="RESET", keyword=keyword)
+        m = _SET_GUC_RE.match(sql)
+        if not m:
+            raise InvalidStatementSyntax(
+                "syntax error at or near \"SET\"")
+        scope, name, raw_value = m.groups()
+        if name.lower() != "synchronous_commit":
+            raise InvalidParameterValue(
+                f"unrecognized configuration parameter \"{name}\"")
+        value = raw_value.strip().strip("'").strip('"').lower()
+        if value not in _SYNCHRONOUS_COMMIT_VALUES:
+            raise InvalidParameterValue(
+                f"invalid value for parameter \"synchronous_commit\": "
+                f"\"{raw_value.strip()}\"")
+        scope = (scope or "").upper()
+        if scope == "LOCAL":
+            if state.in_tx:
+                state.tx_synchronous_commit = value
+            # outside a transaction: no-op (PG emits a warning)
+        elif scope == "SESSION":
+            state.synchronous_commit = value
+        elif state.in_tx:
+            state.tx_synchronous_commit = value  # bare SET in tx = LOCAL
+        else:
+            state.synchronous_commit = value
+        return Result(tag="SET", keyword=keyword)
 
     # -- identity / catalog / auth ------------------------------------------
 
@@ -816,7 +928,7 @@ class Backend:
         # 40001); the client retries the whole transaction.
         session = WriteSession(state.container, state.db_name,
                                owner=state.user or None,
-                               consistency=self._write_consistency,
+                               consistency=self._consistency_for(state),
                                lease_ttl=self.tx_lease_ttl,
                                lease_wait=self.lease_wait,
                                wal=self.wal, delta=self.wal,
@@ -839,6 +951,9 @@ class Backend:
             return "COMMIT"
         session, conn = state.tx, state.tx_conn
         failed = state.tx_failed
+        # read the GUC while in_tx still holds, so a SET LOCAL override
+        # applies to this COMMIT (PostgreSQL reads the value at COMMIT time)
+        consistency = self._consistency_for(state)
         state.tx = None
         state.tx_conn = None
         state.tx_failed = False
@@ -848,12 +963,15 @@ class Backend:
             except Exception:
                 pass
             session.abort()
+            state.tx_synchronous_commit = None
             return "ROLLBACK"
         try:
             conn.commit()
             conn.close()
+            session.consistency = consistency
             session.commit()
             session.__exit__(None, None, None)
+            state.tx_synchronous_commit = None
             return "COMMIT"
         except Exception:
             try:
@@ -861,6 +979,7 @@ class Backend:
             except Exception:
                 pass
             session.abort()
+            state.tx_synchronous_commit = None
             raise
 
     def abort_tx(self, state: ConnectionState) -> str:
@@ -871,6 +990,7 @@ class Backend:
         state.tx = None
         state.tx_conn = None
         state.tx_failed = False
+        state.tx_synchronous_commit = None
         try:
             conn.close()
         except Exception:
@@ -899,7 +1019,7 @@ class Backend:
             try:
                 with WriteSession(state.container, state.db_name,
                                   owner=state.user or None,
-                                  consistency=self._write_consistency,
+                                  consistency=self._consistency_for(state),
                                   wal=True, delta=True,
                                   wal_self_apply_threshold=self.wal_self_apply,
                                   wal_fold_timeout=self.wal_sync_timeout
@@ -1064,7 +1184,7 @@ class Backend:
             return len(rows)
         with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
-                          consistency="strong",
+                          consistency=self._consistency_for(state),
                           lease_wait=self.lease_wait) as session:
             conn = session.connect()
             self._prepare_conn(conn, state.wire_name)
@@ -1306,6 +1426,8 @@ class Backend:
             raise TransactionAborted(
                 "current transaction is aborted, commands ignored until "
                 "end of transaction block")
+        if keyword in ("SET", "SHOW", "RESET"):
+            return self._handle_guc(state, sql, keyword)
         if keyword == "DISCARD":
             if state.in_tx:
                 raise DuplicateTransaction(
@@ -1338,9 +1460,10 @@ class Backend:
 
     def _execute_write(self, state: ConnectionState, statements: list[str],
                        keywords: list[str], params_list: list) -> list[Result]:
-        # consistency="strong": a committed write is visible to a fresh
-        # poll before the commit returns, so the next connection sees it
-        # (read-your-writes across connections).
+        # consistency comes from the connection's synchronous_commit GUC
+        # (default "on" -> "strong": a committed write is visible to a
+        # fresh poll before the commit returns, so the next connection
+        # sees it - read-your-writes across connections).
         if self.wal:
             # WAL mode: one WAL entry per batch, appended optimistically
             # (delta entry against the effective-state snapshot, so a
@@ -1352,7 +1475,7 @@ class Backend:
                                                   params_list)])
         with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
-                          consistency="strong",
+                          consistency=self._consistency_for(state),
                           lease_wait=self.lease_wait) as session:
             conn = session.connect()
             self._prepare_conn(conn, state.wire_name)

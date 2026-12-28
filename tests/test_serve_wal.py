@@ -260,12 +260,12 @@ def test_wal_concurrent_writers_no_lost_updates(tmp_path):
 
 
 def test_wal_sync_backend_wiring(tmp_path):
-    """wal_sync maps wire write sessions to consistency="folded" and
-    requires WAL mode."""
+    """wal_sync requires WAL mode and sets the connection default GUC to
+    remote_apply (folded); without it the default is "on" (strong)."""
     c = _seed_container(tmp_path)
     backend = Backend(c, str(tmp_path / "snaps"), auth="trust",
                       wal=True, wal_sync=True)
-    assert backend._write_consistency == "folded"
+    assert backend.wal_sync is True
     with pytest.raises(ValueError):
         Backend(c, str(tmp_path / "snaps"), auth="trust",
                 wal=False, wal_sync=True)
@@ -315,3 +315,144 @@ def test_wal_applier_stats_include_skipped(tmp_path):
     assert stats["skipped"] == 1
     assert stats["applied"] == 0
     assert stats["errors"] == 0
+
+
+# -- synchronous_commit GUC (per-request consistency through the wire) --------
+
+
+def _guc_server(tmp_path, **backend_kwargs):
+    c = _seed_container(tmp_path)
+    backend = Backend(c, str(tmp_path / "snaps"), auth="trust", wal=True,
+                      **backend_kwargs)
+    server = Server(backend, PGHandler, "127.0.0.1", 0)
+    port = server.start()
+    return c, port, server
+
+
+def test_guc_show_default_and_set_session(tmp_path):
+    c, port, server = _guc_server(tmp_path)
+    try:
+        client = PGClient(port)
+        try:
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"on"]]
+            client.query("SET synchronous_commit = off")
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"off"]]
+            client.query("SET synchronous_commit TO remote_apply")
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"remote_apply"]]
+            client.query("RESET synchronous_commit")
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"on"]]
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_guc_invalid_value_and_unknown_parameter(tmp_path):
+    c, port, server = _guc_server(tmp_path)
+    try:
+        client = PGClient(port)
+        try:
+            with pytest.raises(PgError) as e:
+                client.query("SET synchronous_commit = bogus")
+            assert e.value.code == "22023"
+            with pytest.raises(PgError) as e:
+                client.query("SET work_mem = 4MB")
+            assert e.value.code == "22023"
+            with pytest.raises(PgError) as e:
+                client.query("SHOW work_mem")
+            assert e.value.code == "22023"
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_guc_off_acks_before_fold(tmp_path):
+    """synchronous_commit=off: the write acks with its entry still pending
+    (async mode); the row is visible via WAL-tail folding."""
+    c, port, server = _guc_server(tmp_path)
+    try:
+        client = PGClient(port)
+        try:
+            client.query("SET synchronous_commit = off")
+            _c, _r, tag = client.query(
+                "INSERT INTO items (id, name) VALUES (100, 'async')")
+            assert tag == "INSERT 0 1"
+            assert len(c.wal_pending("testdb")) == 1  # not folded at ack
+            assert _count(client) == 3  # visible via tail folding
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_guc_remote_apply_acks_after_fold(tmp_path):
+    """synchronous_commit=remote_apply: the write acks only after its entry
+    is folded into the manifest (nothing pending at ack)."""
+    c, port, server = _guc_server(tmp_path)
+    try:
+        client = PGClient(port)
+        try:
+            client.query("SET synchronous_commit = remote_apply")
+            _c, _r, tag = client.query(
+                "INSERT INTO items (id, name) VALUES (100, 'sync')")
+            assert tag == "INSERT 0 1"
+            assert c.wal_pending("testdb") == []  # folded at ack
+            assert _committed_count(c, "testdb", tmp_path / "gt") == 3
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_guc_set_local_scoped_to_transaction(tmp_path):
+    """SET LOCAL inside a transaction controls that COMMIT's consistency
+    and reverts afterwards; bare SET inside a tx behaves like SET LOCAL."""
+    c, port, server = _guc_server(tmp_path)
+    try:
+        client = PGClient(port)
+        try:
+            client.query("BEGIN")
+            client.query("SET LOCAL synchronous_commit = remote_apply")
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"remote_apply"]]
+            client.query("INSERT INTO items (id, name) VALUES (100, 'tx')")
+            client.query("COMMIT")
+            # folded at ack, and the session default is untouched
+            assert c.wal_pending("testdb") == []
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"on"]]
+            # bare SET inside a tx behaves like SET LOCAL
+            client.query("BEGIN")
+            client.query("SET synchronous_commit = off")
+            client.query("INSERT INTO items (id, name) VALUES (101, 'tx2')")
+            client.query("COMMIT")
+            assert len(c.wal_pending("testdb")) == 1  # async ack
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"on"]]
+        finally:
+            client.close()
+    finally:
+        server.stop()
+
+
+def test_guc_default_derives_from_wal_sync_flag(tmp_path):
+    """--wal-sync sets the connection default to remote_apply."""
+    c, port, server = _guc_server(tmp_path, wal_sync=True)
+    try:
+        client = PGClient(port)
+        try:
+            _c, rows, _t = client.query("SHOW synchronous_commit")
+            assert rows == [[b"remote_apply"]]
+            _c, _r, tag = client.query(
+                "INSERT INTO items (id, name) VALUES (100, 'def')")
+            assert tag == "INSERT 0 1"
+            assert c.wal_pending("testdb") == []  # folded by default
+        finally:
+            client.close()
+    finally:
+        server.stop()

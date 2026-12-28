@@ -60,9 +60,11 @@ tests/test_pgwire.py            stdlib-only protocol client + tests
   simple and extended query loops, COPY, and SQLSTATE error mapping.
 
 Reads run on the blobsql read path (no lease, snapshot cache through the
-block cache); writes run on the serverless write path with
-`consistency="strong"` (a committed write is visible to a fresh poll before
-the commit returns, so the next connection sees it).
+block cache); writes run on the serverless write path. The per-connection
+write consistency defaults to `consistency="strong"` (a committed write is
+visible to a fresh poll before the commit returns, so the next connection
+sees it) and is tunable per request through the `synchronous_commit` GUC
+(see "Per-request consistency" below).
 
 ## WAL write mode (`serve --wal`)
 
@@ -147,6 +149,38 @@ use `--wal-sync` for writes that must not be silently lost (see above);
 every committed write
 appends one chain entry, so run `blobsql compact` periodically like any
 delta-mode usage.
+
+## Per-request consistency: the `synchronous_commit` GUC
+
+The write consistency level is tunable per request through the standard
+PostgreSQL parameter, with PostgreSQL spelling and semantics. The mapping
+to blobsql write-path consistency levels:
+
+| `synchronous_commit` value | WAL mode (`serve --wal`) | Phase 1 (default) |
+|---|---|---|
+| `off`, `local` | `eventual` — ack after the WAL append + staleness check | `eventual` — ack after the manifest CAS, no read-back |
+| `on`, `remote_write` | `strong` — ack after read-back of the entry and blocks | `strong` — ack after CAS + read-back (the default) |
+| `remote_apply` | `folded` — ack only after the entry is folded into the manifest | `strong` (every Phase-1 commit is a manifest CAS — folded by construction) |
+
+Semantics, as in PostgreSQL:
+
+- `SET synchronous_commit = ...` outside a transaction sets the session
+  default; a bare `SET` inside a transaction behaves like `SET LOCAL`.
+- `SET LOCAL ...` scopes the value to the current transaction's COMMIT;
+  outside a transaction it is a no-op. `SET SESSION ...` is session-wide;
+  `RESET` restores the default; `SHOW` reports the effective value.
+- The value is read at COMMIT time, so `SET LOCAL` inside a transaction
+  controls that transaction's commit consistency.
+- The connection default derives from the server flag: `--wal-sync` sets
+  it to `remote_apply`; otherwise `on`.
+- Unknown parameter names and invalid values are rejected with SQLSTATE
+  `22023`; malformed `SET` syntax with `42601`.
+
+What each ack point guarantees, the residual risks of the async levels
+(multi-writer base retraction can tombstone an already-acked entry; use
+`remote_apply` for writes that must not be silently lost), the failure
+mechanisms, and monitoring are documented in
+[write-path-consistency.md](write-path-consistency.md).
 
 ## Instance model (hosted, branchable databases)
 
@@ -341,9 +375,12 @@ handshakes (success, wrong password, unknown user, precomputed verifier,
 default password), CONNECT grants, instance routing/isolation/`pg_database`
 listing, the root-prefix router, and the durability property (writes
 committed through the server are read straight from the container,
-bypassing the server). `tests/test_serve_wal.py` (8 tests) covers WAL mode
+bypassing the server). `tests/test_serve_wal.py` (17 tests) covers WAL mode
 through the wire: tail-fold visibility before apply, explicit transactions
 (COMMIT/ROLLBACK and the 40001 conflict), COPY, the extended protocol,
-batch atomicity, the background applier thread, and 8 concurrent wire
-writers with ground truth read from the store. CI runs the full suite on
-Python 3.13 with no deselected tests.
+batch atomicity, the background applier thread, 8 concurrent wire writers
+with ground truth read from the store, full-sync mode (`--wal-sync`
+wiring), and the `synchronous_commit` GUC (SHOW/SET/RESET session and
+transaction-scoped semantics, invalid values, per-request ack points —
+`off` acks before fold, `remote_apply` acks after). CI runs the full suite
+on Python 3.13 with no deselected tests.
