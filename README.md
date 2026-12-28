@@ -181,7 +181,10 @@ pending entries into the manifest in batches with one CAS commit.
 
 The `FileSystemBackend` uses `flock(2)` cross-process locks for conditional
 writes (If-None-Match / If-Match) to match the server-side atomicity of
-S3/Azure/GCS.
+S3/Azure/GCS. Note that its concurrency semantics otherwise differ from
+real object stores (the "current version" pointer can tear under concurrent
+readers) — see [docs/fs-backend-concurrency.md](docs/fs-backend-concurrency.md)
+before interpreting `fs://` test failures under concurrency.
 
 ### CLI (Phase 2)
 
