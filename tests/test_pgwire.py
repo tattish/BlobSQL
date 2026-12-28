@@ -192,6 +192,70 @@ class PGClient:
         self._send_msg(b"S", b"")  # Sync
         return self._collect_until_ready()
 
+    def _expect_copy_in_response(self):
+        """Read until CopyInResponse ('G'); raise a stored error at 'Z'."""
+        error = None
+        while True:
+            mtype, payload = self._read_message()
+            if mtype == b"G":
+                return
+            if mtype == b"E":
+                error = PgError(*self._parse_error(payload))
+            elif mtype == b"Z":
+                self.last_status = payload[:1]
+                if error is not None:
+                    raise error
+                raise AssertionError("ReadyForQuery without CopyInResponse")
+
+    def copy_simple(self, sql, data: bytes):
+        """Simple-protocol COPY FROM STDIN; returns (columns, rows, tag)."""
+        self._send_msg(b"Q", sql.encode() + b"\x00")
+        self._expect_copy_in_response()
+        self._send_msg(b"d", data)
+        self._send_msg(b"c", b"")  # CopyDone
+        return self._collect_until_ready()
+
+    def copy_extended(self, sql, data: bytes):
+        """Extended-protocol COPY FROM STDIN; returns (columns, rows, tag)."""
+        self._send_msg(b"P", b"\x00" + sql.encode() + b"\x00"
+                       + struct.pack("!h", 0))
+        self._send_msg(b"B", b"\x00\x00" + struct.pack("!h", 0)
+                       + struct.pack("!h", 0) + struct.pack("!h", 0))
+        self._send_msg(b"D", b"P\x00")
+        self._send_msg(b"E", b"\x00" + struct.pack("!i", 0))
+        self._expect_copy_in_response()
+        self._send_msg(b"d", data)
+        self._send_msg(b"c", b"")  # CopyDone
+        self._send_msg(b"S", b"")  # Sync
+        return self._collect_until_ready()
+
+    def copy_to(self, sql):
+        """COPY TO STDOUT; returns (format_code, ncols, data_bytes, tag)."""
+        self._send_msg(b"Q", sql.encode() + b"\x00")
+        mtype, payload = self._read_message()
+        if mtype == b"E":
+            error = PgError(*self._parse_error(payload))
+            while True:
+                m2, p2 = self._read_message()
+                if m2 == b"Z":
+                    self.last_status = p2[:1]
+                    raise error
+        assert mtype == b"H", f"expected CopyOutResponse, got {mtype!r}"
+        fmt, ncols = struct.unpack("!Bh", payload[:3])
+        data = b""
+        tag = None
+        while True:
+            mtype, payload = self._read_message()
+            if mtype == b"d":
+                data += payload
+            elif mtype == b"C":
+                tag = payload.rstrip(b"\x00").decode()
+            elif mtype == b"E":
+                raise PgError(*self._parse_error(payload))
+            elif mtype == b"Z":
+                self.last_status = payload[:1]
+                return fmt, ncols, data, tag
+
     def close(self, terminate=True):
         if terminate:
             try:
@@ -359,13 +423,297 @@ def test_empty_query(served):
         client.close()
 
 
-def test_copy_from_stdin_not_yet_supported(served):
+def test_copy_simple(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("CREATE TABLE c (a INTEGER, b TEXT)")
+        _cols, _rows, tag = client.copy_simple(
+            "COPY c (a, b) FROM STDIN", b"1\tone\n2\ttwo\n")
+        assert tag == "COPY 2"
+        columns, rows, _tag = client.query("SELECT a, b FROM c ORDER BY a")
+        assert decode_rows(columns, rows) == [[1, "one"], [2, "two"]]
+    finally:
+        client.close()
+
+
+def test_copy_simple_no_column_list_and_nulls(served):
+    """Without a column list the columns come from the table; \\N is NULL."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("CREATE TABLE c2 (a INTEGER, b TEXT)")
+        _cols, _rows, tag = client.copy_simple(
+            "COPY c2 FROM STDIN", b"1\t\\N\n2\tescaped\\ttab\n")
+        assert tag == "COPY 2"
+        columns, rows, _tag = client.query("SELECT a, b FROM c2 ORDER BY a")
+        assert decode_rows(columns, rows) == [[1, None], [2, "escaped\ttab"]]
+    finally:
+        client.close()
+
+
+def test_copy_extended(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("CREATE TABLE c3 (a INTEGER, b TEXT)")
+        _cols, _rows, tag = client.copy_extended(
+            "COPY c3 (a, b) FROM STDIN", b"7\tseven\n")
+        assert tag == "COPY 1"
+        columns, rows, _tag = client.query("SELECT a, b FROM c3")
+        assert decode_rows(columns, rows) == [[7, "seven"]]
+    finally:
+        client.close()
+
+
+def test_copy_inside_transaction(served):
+    """COPY on the transaction's working copy; COMMIT makes it visible."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("BEGIN")
+        client.query("CREATE TABLE c4 (a INTEGER)")
+        _cols, _rows, tag = client.copy_simple(
+            "COPY c4 FROM STDIN", b"1\n2\n3\n")
+        assert tag == "COPY 3"
+        client.query("COMMIT")
+        columns, rows, _tag = client.query("SELECT count(*) FROM c4")
+        assert decode_rows(columns, rows) == [[3]]
+    finally:
+        client.close()
+
+
+def test_copy_bad_row_width(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("CREATE TABLE c5 (a INTEGER, b TEXT)")
+        with pytest.raises(PgError) as err:
+            client.copy_simple("COPY c5 FROM STDIN", b"1\n")  # 1 field, want 2
+        assert err.value.code == "22P04"
+    finally:
+        client.close()
+
+
+def test_copy_unknown_table(served):
     _c, port, _snap = served
     client = PGClient(port)
     try:
         with pytest.raises(PgError) as err:
-            client.query("COPY items FROM STDIN")
-        assert err.value.code == "0A000"
+            client.copy_simple("COPY nosuchtable FROM STDIN", b"1\n")
+        assert err.value.code == "42P01"
+    finally:
+        client.close()
+
+
+# -- catalog emulation ------------------------------------------------------------
+
+def test_information_schema_tables(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query(
+            "SELECT table_name, table_type FROM information_schema.tables "
+            "WHERE table_schema = 'public' ORDER BY table_name")
+        assert decode_rows(columns, rows) == [["items", "BASE TABLE"]]
+    finally:
+        client.close()
+
+
+def test_information_schema_columns(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query(
+            "SELECT column_name, data_type, is_nullable "
+            "FROM information_schema.columns WHERE table_name = 'items' "
+            "ORDER BY ordinal_position")
+        assert decode_rows(columns, rows) == [
+            ["id", "bigint", "NO"],
+            ["name", "text", "YES"],
+            ["price", "double precision", "YES"],
+            ["data", "bytea", "YES"],
+        ]
+    finally:
+        client.close()
+
+
+def test_pg_catalog_pg_tables(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query(
+            "SELECT schemaname, tablename FROM pg_catalog.pg_tables")
+        assert decode_rows(columns, rows) == [["public", "items"]]
+    finally:
+        client.close()
+
+
+def test_catalog_join_with_user_table(served):
+    """Catalog tables join with user tables across the attached databases."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query(
+            "SELECT t.table_name, count(*) FROM information_schema.tables t "
+            "JOIN items i ON t.table_name = 'items' GROUP BY t.table_name")
+        assert decode_rows(columns, rows) == [["items", 2]]
+    finally:
+        client.close()
+
+
+def test_pg_class_attribute_join_unqualified(served):
+    """DuckDB-style catalog join over unqualified names (TEMP view aliases)."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query(
+            "SELECT c.relname, a.attname, t.typname FROM pg_class c "
+            "JOIN pg_attribute a ON c.oid = a.attrelid "
+            "JOIN pg_type t ON a.atttypid = t.oid "
+            "WHERE c.relname = 'items' ORDER BY a.attnum")
+        assert decode_rows(columns, rows) == [
+            ["items", "id", "int8"],
+            ["items", "name", "text"],
+            ["items", "price", "float8"],
+            ["items", "data", "bytea"],
+        ]
+    finally:
+        client.close()
+
+
+# -- COPY TO STDOUT -----------------------------------------------------------------
+
+def test_copy_to_stdout_text(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        fmt, ncols, data, tag = client.copy_to(
+            "COPY (SELECT id, name FROM items ORDER BY id) TO STDOUT")
+        assert fmt == 0 and ncols == 2
+        assert data == b"1\tapple\n2\tpear\n"
+        assert tag == "COPY 2"
+    finally:
+        client.close()
+
+
+def test_copy_to_stdout_binary(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        fmt, ncols, data, tag = client.copy_to(
+            'COPY (SELECT id, name FROM items ORDER BY id) TO STDOUT '
+            '(FORMAT "binary")')
+        assert fmt == 1 and ncols == 2
+        assert data.startswith(b"PGCOPY\n\xff\r\n\x00")
+        # header: 11-byte signature + int32 flags + int32 ext length = 19
+        off = 19
+        rows = []
+        while True:
+            (nfields,) = struct.unpack("!h", data[off:off + 2])
+            off += 2
+            if nfields == -1:
+                break
+            row = []
+            for _ in range(nfields):
+                (length,) = struct.unpack("!i", data[off:off + 4])
+                off += 4
+                if length == -1:
+                    row.append(None)
+                else:
+                    row.append(data[off:off + length])
+                    off += length
+            rows.append(row)
+        assert len(rows) == 2
+        # id is int8 (8-byte big-endian), name is text
+        assert struct.unpack("!q", rows[0][0])[0] == 1
+        assert rows[0][1] == b"apple"
+        assert struct.unpack("!q", rows[1][0])[0] == 2
+        assert rows[1][1] == b"pear"
+        assert tag == "COPY 2"
+    finally:
+        client.close()
+
+
+def test_copy_to_table_form(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        fmt, ncols, data, tag = client.copy_to("COPY items TO STDOUT")
+        assert fmt == 0 and ncols == 4
+        assert tag == "COPY 2"
+        # bytea in COPY text format: \x hex with the backslash escaped
+        assert data.startswith(b"1\tapple\t1.5\t\\\\x0102\n")
+        assert b"2\tpear\t2.25\t\\N\n" in data
+    finally:
+        client.close()
+
+
+# -- SQL rewrites and PostgreSQL functions --------------------------------------------
+
+def test_public_schema_qualifier_stripped(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query(
+            'SELECT "id" FROM "public"."items" ORDER BY "id"')
+        assert decode_rows(columns, rows) == [[1], [2]]
+        columns, rows, _tag = client.query(
+            "SELECT id FROM public.items ORDER BY id")
+        assert decode_rows(columns, rows) == [[1], [2]]
+    finally:
+        client.close()
+
+
+def test_pg_cast_syntax_rewritten(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query("SELECT '42'::int AS n")
+        assert decode_rows(columns, rows) == [[42]]
+    finally:
+        client.close()
+
+
+def test_alias_keyword_quoted(served):
+    """AS notnull collides with a SQLite reserved word; it must be quoted."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query("SELECT 1 AS notnull")
+        assert [name for name, _oid in columns] == ["notnull"]
+        assert decode_rows(columns, rows) == [[1]]
+    finally:
+        client.close()
+
+
+def test_discard_all_noop(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        _columns, _rows, tag = client.query("DISCARD ALL")
+        assert tag == "DISCARD ALL"
+    finally:
+        client.close()
+
+
+def test_postgres_scalar_functions(served):
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        columns, rows, _tag = client.query("SELECT version()")
+        assert b"PostgreSQL" in rows[0][0]
+        columns, rows, _tag = client.query("SELECT current_database()")
+        assert decode_rows(columns, rows) == [["testdb"]]
+        columns, rows, _tag = client.query(
+            "SELECT split_part('a-b-c', '-', 2)")
+        assert decode_rows(columns, rows) == [["b"]]
+        columns, rows, _tag = client.query("SELECT to_regclass('items')")
+        assert decode_rows(columns, rows) == [["items"]]
+        columns, rows, _tag = client.query("SELECT to_regclass('nope')")
+        assert decode_rows(columns, rows) == [[None]]
+        columns, rows, _tag = client.query("SELECT current_setting('TimeZone')")
+        assert decode_rows(columns, rows) == [["UTC"]]
     finally:
         client.close()
 

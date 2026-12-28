@@ -50,6 +50,8 @@ READ_KEYWORDS = {"SELECT", "WITH", "EXPLAIN", "VALUES"}
 TX_BEGIN = {"BEGIN", "START"}
 TX_COMMIT = {"COMMIT", "END"}
 TX_KEYWORDS = TX_BEGIN | TX_COMMIT | {"ROLLBACK", "SAVEPOINT", "RELEASE"}
+# Keywords that route a simple-protocol batch to per-statement dispatch.
+DISPATCH_KEYWORDS = TX_KEYWORDS | {"DISCARD"}
 
 # Single-writer topology (Saman control planes are single machines): a
 # connection may hold the write lease for a whole BEGIN..COMMIT span, so
@@ -84,6 +86,14 @@ class DuplicateTransaction(ServeError):
 
 class NoTransaction(ServeError):
     sqlstate = "25P01"
+
+
+class UndefinedTable(ServeError):
+    sqlstate = "42P01"
+
+
+class BadCopyFormat(ServeError):
+    sqlstate = "22P04"
 
 
 @dataclass
@@ -170,6 +180,212 @@ def parse_copy_from_stdin(sql: str) -> tuple[str, list[str] | None] | None:
     if m.group(2):
         cols = [c.strip().strip('"') for c in m.group(2).split(",")]
     return table, cols
+
+
+_COPY_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t",
+                 "v": "\v", "\\": "\\"}
+
+
+def _copy_unescape(field: str) -> str:
+    out = []
+    i = 0
+    while i < len(field):
+        ch = field[i]
+        if ch == "\\" and i + 1 < len(field):
+            nxt = field[i + 1]
+            out.append(_COPY_ESCAPES.get(nxt, nxt))
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def parse_copy_text(data: bytes, ncols: int) -> list[tuple]:
+    """Parse PostgreSQL text-format COPY data into rows of Python values.
+
+    Tab-separated fields, \\N is NULL, backslash escapes are resolved.
+    A line containing only \\. ends the data.
+    """
+    text = data.decode("utf-8", "replace")
+    rows: list[tuple] = []
+    for line in text.split("\n"):
+        line = line.rstrip("\r")
+        if not line:
+            continue
+        if line == "\\.":
+            break
+        fields = line.split("\t")
+        if len(fields) != ncols:
+            raise BadCopyFormat(
+                f"COPY row has {len(fields)} fields, expected {ncols}")
+        rows.append(tuple(
+            None if f == "\\N" else _copy_unescape(f) for f in fields))
+    return rows
+
+
+def parse_copy_to_stdout(sql: str) -> tuple[str, str] | None:
+    """Parse COPY (query) | table TO STDOUT [(FORMAT text|binary)].
+
+    Returns (select_query, format) or None if the statement is not a
+    COPY TO STDOUT we support. The parenthesized query is scanned with
+    paren-depth and quote awareness.
+    """
+    s = _strip_leading_comments(sql).strip().rstrip(";").strip()
+    m = re.match(r"(?i)^COPY\s+", s)
+    if not m:
+        return None
+    rest = s[m.end():].lstrip()
+    if rest.startswith("("):
+        depth = 0
+        i = 0
+        in_str: str | None = None
+        while i < len(rest):
+            ch = rest[i]
+            if in_str:
+                if ch == in_str:
+                    in_str = None
+            elif ch in "'\"":
+                in_str = ch
+            elif ch == "(":
+                depth += 1
+            elif ch == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        if depth != 0:
+            return None
+        query = rest[1:i]
+        rest = rest[i + 1:].lstrip()
+    else:
+        m2 = re.match(r'([A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?|"[^"]+")',
+                      rest)
+        if not m2:
+            return None
+        query = f"SELECT * FROM {m2.group(1)}"
+        rest = rest[m2.end():].lstrip()
+    m3 = re.match(r"(?i)^TO\s+STDOUT\b", rest)
+    if not m3:
+        return None
+    rest = rest[m3.end():].strip()
+    fmt = "text"
+    if rest:
+        m4 = re.match(r'(?i)^\(\s*FORMAT\s+"?(\w+)"?\s*\)$', rest)
+        if not m4:
+            return None
+        fmt = m4.group(1).lower()
+    if fmt not in ("text", "binary"):
+        return None
+    return query, fmt
+
+
+_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def quote_ident(name: str) -> str:
+    """Quote an identifier for safe interpolation into SQL."""
+    if not _IDENT_RE.match(name):
+        raise UnsupportedStatement(f"invalid identifier: {name!r}")
+    return f'"{name}"'
+
+
+def _decl_to_typname(decl: str | None) -> str:
+    """Map a SQLite declared type to a pg typname (affinity-ish rules)."""
+    d = (decl or "").upper()
+    for key, name in Backend._DECL_TYPES:
+        if key in d:
+            return name
+    return "bytea" if not d else "numeric"
+
+
+def _current_setting(name) -> str | None:
+    if name is None:
+        return None
+    return {"timezone": "UTC", "server_version": "16.0",
+            "standard_conforming_strings": "on",
+            "client_encoding": "UTF8"}.get(str(name).lower())
+
+
+def _to_regclass(conn: sqlite3.Connection, name) -> str | None:
+    if not name:
+        return None
+    table = str(name).split(".")[-1].strip('"')
+    row = conn.execute(
+        "SELECT name FROM main.sqlite_master WHERE name = ?",
+        (table,)).fetchone()
+    return row[0] if row else None
+
+
+def _split_part(s, delim, n) -> str | None:
+    """PostgreSQL split_part(string, delimiter, field)."""
+    if s is None or delim is None or n is None:
+        return None
+    if n <= 0:
+        return None  # PostgreSQL errors here; we return NULL
+    parts = str(s).split(str(delim))
+    return parts[n - 1] if n <= len(parts) else ""
+
+
+# SQLite reserved words that clients may use as column aliases (PostgreSQL
+# allows them); unquoted they are syntax errors in SQLite.
+_SQLITE_KEYWORDS = frozenset(
+    "ABORT ACTION ADD AFTER ALL ALTER ALWAYS ANALYZE AND AS ASC ATTACH "
+    "AUTOINCREMENT BEFORE BEGIN BETWEEN BY CASCADE CASE CAST CHECK COLLATE "
+    "COLUMN COMMIT CONFLICT CONSTRAINT CREATE CROSS CURRENT CURRENT_DATE "
+    "CURRENT_TIME CURRENT_TIMESTAMP DATABASE DEFAULT DEFERRABLE DEFERRED "
+    "DELETE DESC DETACH DISTINCT DO DROP EACH ELSE END ESCAPE EXCEPT EXCLUDE "
+    "EXCLUSIVE EXISTS EXPLAIN FAIL FILTER FIRST FOLLOWING FOR FOREIGN FROM "
+    "FULL GENERATED GLOB GROUP GROUPS HAVING IF IGNORE IMMEDIATE IN INDEX "
+    "INDEXED INITIALLY INNER INSERT INSTEAD INTERSECT INTO IS ISNULL JOIN "
+    "KEY LAST LEFT LIKE LIMIT MATCH MATERIALIZED NATURAL NO NOT NOTHING "
+    "NOTNULL NULL NULLS OF OFFSET ON OR ORDER OTHERS OUTER OVER PARTITION "
+    "PLAN PRAGMA PRECEDING PRIMARY QUERY RAISE RANGE RECURSIVE REFERENCES "
+    "REGEXP REINDEX RELEASE RENAME REPLACE RESTRICT RETURNING RIGHT "
+    "ROLLBACK ROW ROWS SAVEPOINT SELECT SET TABLE TEMP TEMPORARY THEN TIES "
+    "TO TRANSACTION TRIGGER UNBOUNDED UNION UNIQUE UPDATE USING VACUUM "
+    "VALUES VIEW VIRTUAL WHEN WHERE WINDOW WITH WITHOUT".split())
+
+_ALIAS_RE = re.compile(r"\bAS\s+([A-Za-z_][A-Za-z0-9_]*)\b", re.I)
+
+
+def rewrite_alias_keywords(sql: str) -> str:
+    """Quote column aliases that collide with SQLite reserved words.
+
+    PostgreSQL clients (e.g. DuckDB's postgres extension) emit aliases like
+    `AS notnull`, which SQLite rejects as syntax errors. Quoting the alias
+    preserves the column name in the result description.
+    """
+    def repl(m: re.Match) -> str:
+        word = m.group(1)
+        if word.upper() in _SQLITE_KEYWORDS:
+            return f"AS \"{word}\""
+        return m.group(0)
+    return _ALIAS_RE.sub(repl, sql)
+
+
+# "public" is the only schema in the emulation; clients qualify table names
+# with it ("public"."items"), which SQLite would read as an attached database.
+_PUBLIC_QUALIFIER_RE = re.compile(r'"public"\s*\.\s*|\bpublic\s*\.\s*', re.I)
+
+# PostgreSQL cast syntax expr::type -> CAST(expr AS type). Handles simple
+# identifiers, quoted identifiers and string literals as the operand.
+_CAST_RE = re.compile(
+    r"((?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*"
+    r"|\"[^\"]*\"|'[^']*')::([A-Za-z_][A-Za-z0-9_]*)")
+
+
+def rewrite_sql(sql: str) -> str:
+    """Translate PostgreSQL-isms in client SQL to SQLite-executable SQL.
+
+    Strips the "public" schema qualifier, rewrites :: casts, and quotes
+    aliases that collide with SQLite reserved words. Applied to every
+    statement before execution; known limitations: rewrites inside string
+    literals are not excluded.
+    """
+    sql = _PUBLIC_QUALIFIER_RE.sub("", sql)
+    sql = _CAST_RE.sub(r"CAST(\1 AS \2)", sql)
+    return rewrite_alias_keywords(sql)
 
 
 class ConnectionState:
@@ -265,6 +481,7 @@ class Backend:
         session.__enter__()
         state.tx = session
         state.tx_conn = session.connect()
+        self._prepare_conn(state.tx_conn, state.db_name)
         state.tx_failed = False
 
     def commit_tx(self, state: ConnectionState) -> str:
@@ -335,7 +552,7 @@ class Backend:
             return []
         keywords = [first_keyword(s) for s in statements]
         words = [lead_words(s, 2) for s in statements]
-        if any(kw in TX_KEYWORDS for kw in keywords):
+        if any(kw in DISPATCH_KEYWORDS for kw in keywords):
             return [self._dispatch(state, s, kw, w, None)
                     for s, kw, w in zip(statements, keywords, words)]
         if state.tx_failed:
@@ -343,13 +560,13 @@ class Backend:
                 "current transaction is aborted, commands ignored until "
                 "end of transaction block")
         if state.in_tx:
-            return [self._run_one(state.tx_conn, s, kw)
+            return [self._run_one(state.tx_conn, s, kw, state=state)
                     for s, kw in zip(statements, keywords)]
         if all(kw in READ_KEYWORDS for kw in keywords):
-            return self._execute_read(state.db_name, statements, keywords,
+            return self._execute_read(state, statements, keywords,
                                       [None] * len(statements))
-        return self._execute_write(state.db_name, state.user, statements,
-                                   keywords, [None] * len(statements))
+        return self._execute_write(state, statements, keywords,
+                                   [None] * len(statements))
 
     def execute_one(self, state: ConnectionState, sql: str,
                     params: list | None = None) -> list[Result]:
@@ -376,14 +593,18 @@ class Backend:
         if first_keyword(sql) not in READ_KEYWORDS:
             return None
         if state.in_tx:
-            cur = state.tx_conn.execute(sql, params or ())
+            self._prepare_catalog(state.tx_conn, sql, state.db_name)
+            cur = state.tx_conn.execute(rewrite_sql(sql),
+                                        params or ())
             rows = cur.fetchmany(8)
             cols = [d[0] for d in cur.description] if cur.description else []
             return cols, rows
         reader = Reader(self.container, state.db_name, self.snapshot_dir)
         conn = reader.connect()
+        self._prepare_conn(conn, state.db_name)
         try:
-            cur = conn.execute(sql, params or ())
+            self._prepare_catalog(conn, sql, state.db_name)
+            cur = conn.execute(rewrite_sql(sql), params or ())
             rows = cur.fetchmany(8)
             cols = [d[0] for d in cur.description] if cur.description else []
             return cols, rows
@@ -393,6 +614,283 @@ class Backend:
     def _check_database(self, db_name: str) -> None:
         if not self.has_database(db_name):
             raise UnknownDatabase(f'database "{db_name}" does not exist')
+
+    def _prepare_conn(self, conn: sqlite3.Connection, db_name: str) -> None:
+        """Register PostgreSQL-compatible scalar functions on a connection."""
+        conn.create_function("version", 0, lambda: "PostgreSQL 16.0 (blobsql)")
+        conn.create_function("current_database", 0, lambda: db_name)
+        conn.create_function("current_setting", 1, _current_setting)
+        conn.create_function("pg_encoding_to_char", 1, lambda _e: "UTF8")
+        conn.create_function("to_regclass", 1,
+                             lambda name: _to_regclass(conn, name))
+        conn.create_function("split_part", 3, _split_part)
+
+    # -- COPY FROM STDIN ----------------------------------------------------------
+
+    def copy_columns(self, state: ConnectionState, table: str,
+                     cols: list[str] | None) -> list[str]:
+        """Resolve the column list for a COPY (before CopyInResponse)."""
+        if cols:
+            for c in cols:
+                quote_ident(c)
+            return cols
+        quote_ident(table)
+        if state.in_tx:
+            return self._table_columns(state.tx_conn, table)
+        reader = Reader(self.container, state.db_name, self.snapshot_dir)
+        conn = reader.connect()
+        self._prepare_conn(conn, state.db_name)
+        try:
+            return self._table_columns(conn, table)
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _table_columns(conn: sqlite3.Connection, table: str) -> list[str]:
+        rows = conn.execute(
+            f"PRAGMA table_info({quote_ident(table)})").fetchall()
+        if not rows:
+            raise UndefinedTable(f'table "{table}" does not exist')
+        return [r[1] for r in rows]
+
+    def execute_copy(self, state: ConnectionState, table: str,
+                     columns: list[str], data: bytes) -> int:
+        """Insert collected text-format COPY data; returns the row count.
+
+        Runs on the transaction's working copy when a transaction is open
+        (no commit - the transaction owns it), otherwise in one autocommit
+        write session.
+        """
+        quote_ident(table)
+        rows = parse_copy_text(data, len(columns))
+        if not rows:
+            return 0
+        if state.in_tx:
+            self._insert_rows(state.tx_conn, table, columns, rows)
+            return len(rows)
+        with WriteSession(self.container, state.db_name,
+                          owner=state.user or None,
+                          consistency="strong") as session:
+            conn = session.connect()
+            self._prepare_conn(conn, state.db_name)
+            try:
+                self._insert_rows(conn, table, columns, rows)
+                conn.commit()
+            finally:
+                conn.close()
+            session.commit()
+            return len(rows)
+
+    @staticmethod
+    def _insert_rows(conn: sqlite3.Connection, table: str,
+                     columns: list[str], rows: list[tuple]) -> None:
+        cols = ", ".join(quote_ident(c) for c in columns)
+        placeholders = ", ".join("?" for _ in columns)
+        sql = (f"INSERT INTO {quote_ident(table)} ({cols}) "
+               f"VALUES ({placeholders})")
+        for i in range(0, len(rows), 500):
+            conn.executemany(sql, rows[i:i + 500])
+
+    # -- catalog emulation (information_schema / pg_catalog subset) ---------------
+
+    # Matches qualified references (information_schema.x, pg_catalog.x) and
+    # unqualified catalog table names (real PostgreSQL resolves those through
+    # the implicit pg_catalog search path; DuckDB's postgres extension relies
+    # on it). False positives on user tables named pg_* merely trigger a
+    # catalog rebuild - harmless.
+    _CATALOG_RE = re.compile(
+        r"\b(?:information_schema|pg_catalog)\s*\."
+        r"|\b(?:pg_namespace|pg_class|pg_attribute|pg_type|pg_description"
+        r"|pg_constraint|pg_indexes|pg_settings|pg_database|pg_tables"
+        r"|pg_roles|pg_enum)\b", re.I)
+
+    # Unqualified catalog names aliased through TEMP views onto the attached
+    # pg_catalog database (TEMP views may reference attached databases).
+    _UNQUALIFIED_VIEWS = ("pg_namespace", "pg_class", "pg_attribute", "pg_type",
+                          "pg_description", "pg_constraint", "pg_indexes",
+                          "pg_settings", "pg_database", "pg_tables", "pg_enum")
+
+    # Base types: (oid, typname) with PostgreSQL's conventional OIDs.
+    _BASE_TYPES = ((16, "bool"), (17, "bytea"), (20, "int8"), (21, "int2"),
+                   (23, "int4"), (25, "text"), (700, "float4"), (701, "float8"),
+                   (1043, "varchar"), (1082, "date"), (1114, "timestamp"),
+                   (1184, "timestamptz"), (1700, "numeric"))
+    _TYPENAME_OID = {name: oid for oid, name in _BASE_TYPES}
+    _TYPENAME_DATA_TYPE = {
+        "bool": "boolean", "bytea": "bytea", "int8": "bigint",
+        "int2": "smallint", "int4": "integer", "text": "text",
+        "float4": "real", "float8": "double precision",
+        "varchar": "character varying", "date": "date",
+        "timestamp": "timestamp without time zone",
+        "timestamptz": "timestamp with time zone", "numeric": "numeric",
+    }
+    # SQLite declared-type substring -> pg typname (checked in order).
+    _DECL_TYPES = (("TIMESTAMPTZ", "timestamptz"), ("BOOL", "bool"),
+                   ("TIMESTAMP", "timestamp"), ("DATE", "date"),
+                   ("INT", "int8"), ("CHAR", "text"), ("CLOB", "text"),
+                   ("TEXT", "text"), ("REAL", "float8"), ("FLOA", "float8"),
+                   ("DOUB", "float8"), ("BLOB", "bytea"),
+                   ("NUMERIC", "numeric"), ("DECIMAL", "numeric"))
+
+    def _prepare_catalog(self, conn: sqlite3.Connection, sql: str,
+                         db_name: str) -> None:
+        """Build the emulated catalog databases on conn if the query
+        references information_schema / pg_catalog objects."""
+        if not self._CATALOG_RE.search(sql):
+            return
+        self._build_catalog(conn, db_name)
+
+    def _build_catalog(self, conn: sqlite3.Connection, db_name: str) -> None:
+        """Attach in-memory catalog databases and fill them from sqlite_master.
+
+        Reader connections are PRAGMA query_only=ON; the catalog lives in
+        attached in-memory databases, which must be writable, so query_only
+        is lifted for the build and restored afterwards (the main database
+        stays read-only via mode=ro regardless).
+        """
+        (query_only,) = conn.execute("PRAGMA query_only").fetchone()
+        if query_only:
+            conn.execute("PRAGMA query_only=OFF")
+        try:
+            self._build_catalog_inner(conn, db_name)
+        finally:
+            if query_only:
+                conn.execute("PRAGMA query_only=ON")
+
+    def _build_catalog_inner(self, conn: sqlite3.Connection, db_name: str) -> None:
+        for schema in ("information_schema", "pg_catalog"):
+            try:
+                conn.execute(f"ATTACH ':memory:' AS {quote_ident(schema)}")
+            except sqlite3.OperationalError:
+                pass  # already attached on this connection
+        for tbl in ("information_schema.tables", "information_schema.columns",
+                    "pg_catalog.pg_tables", "pg_catalog.pg_namespace",
+                    "pg_catalog.pg_database", "pg_catalog.pg_class",
+                    "pg_catalog.pg_attribute", "pg_catalog.pg_type",
+                    "pg_catalog.pg_description", "pg_catalog.pg_constraint",
+                    "pg_catalog.pg_indexes", "pg_catalog.pg_settings",
+                    "pg_catalog.pg_enum"):
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+        for view in self._UNQUALIFIED_VIEWS:
+            conn.execute(f"DROP VIEW IF EXISTS {quote_ident(view)}")
+
+        conn.execute(
+            "CREATE TABLE information_schema.tables ("
+            "table_catalog TEXT, table_schema TEXT, table_name TEXT, "
+            "table_type TEXT)")
+        conn.execute(
+            "CREATE TABLE information_schema.columns ("
+            "table_catalog TEXT, table_schema TEXT, table_name TEXT, "
+            "column_name TEXT, ordinal_position INTEGER, data_type TEXT, "
+            "is_nullable TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_tables ("
+            "schemaname TEXT, tablename TEXT, tableowner TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_namespace (oid INTEGER, nspname TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_database (oid INTEGER, datname TEXT, "
+            "datcollate TEXT, datctype TEXT, encoding INTEGER, "
+            "datlocprovider TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_class (oid INTEGER, relname TEXT, "
+            "relnamespace INTEGER, relkind TEXT, relpages INTEGER)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_attribute (attrelid INTEGER, "
+            "attname TEXT, atttypid INTEGER, atttypmod INTEGER, "
+            "attndims INTEGER, attnum INTEGER, attnotnull INTEGER, "
+            "atthasdef INTEGER, attisdropped INTEGER, attgenerated TEXT, "
+            "attidentity TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_type (oid INTEGER, typname TEXT, "
+            "typnamespace INTEGER, typrelid INTEGER, typtype TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_description (objoid INTEGER, "
+            "objsubid INTEGER, description TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_constraint (oid INTEGER, "
+            "conrelid INTEGER, contype TEXT, conkey TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_indexes (schemaname TEXT, "
+            "tablename TEXT, indexname TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_settings (name TEXT, setting TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_enum (oid INTEGER, enumtypid INTEGER, "
+            "enumlabel TEXT, enumsortorder INTEGER)")
+
+        objects = conn.execute(
+            "SELECT name, type, tbl_name FROM main.sqlite_master "
+            "WHERE type IN ('table', 'view', 'index') "
+            "AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall()
+        tables = [(n, t) for n, t, _tbl in objects if t in ("table", "view")]
+        indexes = [(n, tbl) for n, t, tbl in objects if t == "index"]
+
+        tables_rows, columns_rows, pg_tables_rows = [], [], []
+        class_rows, attribute_rows, type_rows, index_rows = [], [], [], []
+        type_rows.extend((oid, name, 2, 0, "b")
+                         for oid, name in self._BASE_TYPES)
+        for i, (name, obj_type) in enumerate(tables):
+            table_oid = 100 + i
+            relkind = "v" if obj_type == "view" else "r"
+            table_type = "VIEW" if obj_type == "view" else "BASE TABLE"
+            tables_rows.append((db_name, "public", name, table_type))
+            class_rows.append((table_oid, name, 1, relkind, 0))
+            if obj_type == "table":
+                pg_tables_rows.append(("public", name, ""))
+            # composite row type for the table (pg_type.typtype = 'c')
+            type_rows.append((10000 + i, name, 1, table_oid, "c"))
+            for pos, col in enumerate(
+                    conn.execute(
+                        f"PRAGMA main.table_info({quote_ident(name)})"
+                    ).fetchall(), start=1):
+                # col: (cid, name, decltype, notnull, dflt_value, pk)
+                # SQLite reports notnull=0 for INTEGER PRIMARY KEY columns,
+                # so primary keys count as NOT NULL via the pk flag.
+                not_null = bool(col[3]) or bool(col[5])
+                typname = _decl_to_typname(col[2])
+                type_oid = self._TYPENAME_OID.get(typname, 1700)
+                columns_rows.append((
+                    db_name, "public", name, col[1], pos,
+                    self._TYPENAME_DATA_TYPE.get(typname, "numeric"),
+                    "NO" if not_null else "YES"))
+                attribute_rows.append((
+                    table_oid, col[1], type_oid, -1, 0, pos,
+                    1 if not_null else 0, 0, 0, "", ""))
+        for name, tbl in indexes:
+            index_rows.append(("public", tbl, name))
+
+        conn.executemany(
+            "INSERT INTO information_schema.tables VALUES (?, ?, ?, ?)",
+            tables_rows)
+        conn.executemany(
+            "INSERT INTO information_schema.columns VALUES (?, ?, ?, ?, ?, ?, ?)",
+            columns_rows)
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_tables VALUES (?, ?, ?)", pg_tables_rows)
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_namespace VALUES (?, ?)",
+            [(1, "public"), (2, "pg_catalog"), (3, "information_schema")])
+        conn.execute(
+            "INSERT INTO pg_catalog.pg_database VALUES (1, ?, 'C', 'C', 6, 'c')",
+            (db_name,))
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_class VALUES (?, ?, ?, ?, ?)",
+            class_rows)
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_attribute VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            attribute_rows)
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_type VALUES (?, ?, ?, ?, ?)", type_rows)
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_indexes VALUES (?, ?, ?)", index_rows)
+        # pg_description, pg_constraint, pg_settings stay empty (LEFT JOINed
+        # or counted by clients; constraints are not emulated yet).
+        for view in self._UNQUALIFIED_VIEWS:
+            conn.execute(
+                f"CREATE TEMP VIEW {quote_ident(view)} AS "
+                f"SELECT * FROM pg_catalog.{quote_ident(view)}")
 
     def _dispatch(self, state: ConnectionState, sql: str, keyword: str,
                   words: list[str], params: list | None) -> Result:
@@ -408,40 +906,48 @@ class Backend:
             raise TransactionAborted(
                 "current transaction is aborted, commands ignored until "
                 "end of transaction block")
+        if keyword == "DISCARD":
+            if state.in_tx:
+                raise DuplicateTransaction(
+                    "DISCARD ALL cannot run inside a transaction block")
+            return Result(tag="DISCARD ALL", keyword=keyword)
         if keyword in ("SAVEPOINT", "RELEASE") or (
                 keyword == "ROLLBACK" and len(words) >= 2 and words[1] == "TO"):
             if not state.in_tx:
                 raise NoTransaction(
                     "SAVEPOINT can only be used in transaction blocks")
-            return self._run_one(state.tx_conn, sql, keyword, params)
+            return self._run_one(state.tx_conn, sql, keyword, params,
+                                 state=state)
         if state.in_tx:
-            return self._run_one(state.tx_conn, sql, keyword, params)
+            return self._run_one(state.tx_conn, sql, keyword, params,
+                                 state=state)
         if keyword in READ_KEYWORDS:
-            return self._execute_read(state.db_name, [sql], [keyword],
-                                      [params])[0]
-        return self._execute_write(state.db_name, state.user, [sql],
-                                   [keyword], [params])[0]
+            return self._execute_read(state, [sql], [keyword], [params])[0]
+        return self._execute_write(state, [sql], [keyword], [params])[0]
 
-    def _execute_read(self, db_name: str, statements: list[str],
+    def _execute_read(self, state: ConnectionState, statements: list[str],
                       keywords: list[str], params_list: list) -> list[Result]:
-        reader = Reader(self.container, db_name, self.snapshot_dir)
+        reader = Reader(self.container, state.db_name, self.snapshot_dir)
         conn = reader.connect()
+        self._prepare_conn(conn, state.db_name)
         try:
-            return [self._run_one(conn, s, kw, p)
+            return [self._run_one(conn, s, kw, p, state=state)
                     for s, kw, p in zip(statements, keywords, params_list)]
         finally:
             conn.close()
 
-    def _execute_write(self, db_name: str, user: str, statements: list[str],
+    def _execute_write(self, state: ConnectionState, statements: list[str],
                        keywords: list[str], params_list: list) -> list[Result]:
         # consistency="strong": a committed write is visible to a fresh
         # poll before the commit returns, so the next connection sees it
         # (read-your-writes across connections).
-        with WriteSession(self.container, db_name, owner=user or None,
+        with WriteSession(self.container, state.db_name,
+                          owner=state.user or None,
                           consistency="strong") as session:
             conn = session.connect()
+            self._prepare_conn(conn, state.db_name)
             try:
-                results = [self._run_one(conn, s, kw, p)
+                results = [self._run_one(conn, s, kw, p, state=state)
                            for s, kw, p in zip(statements, keywords, params_list)]
                 conn.commit()
             finally:
@@ -450,8 +956,12 @@ class Backend:
             return results
 
     def _run_one(self, conn: sqlite3.Connection, stmt: str, keyword: str,
-                 params: list | None = None) -> Result:
-        cur = conn.execute(stmt, params if params is not None else ())
+                 params: list | None = None,
+                 state: ConnectionState | None = None) -> Result:
+        if state is not None:
+            self._prepare_catalog(conn, stmt, state.db_name)
+        cur = conn.execute(rewrite_sql(stmt),
+                           params if params is not None else ())
         rows = cur.fetchall() if cur.description else []
         columns = [d[0] for d in cur.description] if cur.description else []
         return Result(columns=columns, rows=rows,

@@ -38,7 +38,7 @@ import struct
 from ..engine import LeaseError, WriteConflict
 from . import (Backend, ConnectionState, Result, ServeError,
                UnknownDatabase, UnsupportedStatement, first_keyword,
-               parse_copy_from_stdin)
+               parse_copy_from_stdin, parse_copy_to_stdout)
 
 PROTO_V3 = 196608  # 3.0 << 16
 SSL_REQUEST = 80877103
@@ -256,6 +256,27 @@ def _encode_value(value, oid: int) -> bytes:
         return repr(float(value)).encode()
     if oid in _INT_OIDS:
         return str(int(value)).encode()
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    return str(value).encode("utf-8")
+
+
+def _encode_binary_value(value, oid: int) -> bytes:
+    """Encode a Python value in PostgreSQL binary format for the given OID."""
+    if oid == OID_BOOL:
+        return b"\x01" if value else b"\x00"
+    if oid == OID_INT2:
+        return struct.pack("!h", int(value))
+    if oid == OID_INT4:
+        return struct.pack("!i", int(value))
+    if oid == OID_INT8:
+        return struct.pack("!q", int(value))
+    if oid == OID_FLOAT4:
+        return struct.pack("!f", float(value))
+    if oid == OID_FLOAT8:
+        return struct.pack("!d", float(value))
+    if oid == OID_BYTEA and isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     return str(value).encode("utf-8")
@@ -501,9 +522,14 @@ class PGHandler:
             self._send(b"I")  # EmptyQueryResponse
             self._ready()
             return
-        if parse_copy_from_stdin(sql) is not None:
-            raise UnsupportedStatement(
-                "COPY FROM STDIN is not supported yet (phase 2b)")
+        copy_to = parse_copy_to_stdout(sql)
+        if copy_to is not None:
+            self._copy_to_simple(*copy_to)
+            return
+        copy = parse_copy_from_stdin(sql)
+        if copy is not None:
+            self._copy_simple(*copy)
+            return
         results = self.backend.execute_batch(self.state, sql)
         if not results:
             self._send(b"I")  # EmptyQueryResponse
@@ -645,9 +671,10 @@ class PGHandler:
         if portal is None:
             raise InvalidCursorName(f'portal "{portal_name}" does not exist')
         stmt = self.prepared[portal["stmt"]]
-        if parse_copy_from_stdin(stmt["orig"]) is not None:
-            raise UnsupportedStatement(
-                "COPY FROM STDIN is not supported yet (phase 2b)")
+        copy = parse_copy_from_stdin(stmt["orig"])
+        if copy is not None:
+            self._copy_extended(*copy)
+            return
         params = [portal["params"][s] for s in stmt["slots"]]
         results = self.backend.execute_one(self.state, stmt["sql"], params)
         for res in results:
@@ -664,6 +691,167 @@ class PGHandler:
         else:
             self.portals.pop(name, None)
         self._send(b"3")  # CloseComplete
+
+    # -- COPY FROM STDIN ------------------------------------------------------------
+
+    def _send_copy_in_response(self, ncols: int) -> None:
+        payload = struct.pack("!Bh", 0, ncols)  # overall format: text
+        payload += b"".join(struct.pack("!h", 0) for _ in range(ncols))
+        self._send(b"G", payload)  # CopyInResponse
+
+    def _read_copy_data(self) -> tuple[bytes, str | None]:
+        """Read CopyData messages until CopyDone/CopyFail.
+
+        Returns (data, fail_message); fail_message is not None on CopyFail.
+        """
+        chunks: list[bytes] = []
+        while True:
+            mtype, payload = self._read_message()
+            if mtype == b"d":  # CopyData
+                chunks.append(payload)
+            elif mtype == b"c":  # CopyDone
+                return b"".join(chunks), None
+            elif mtype == b"f":  # CopyFail
+                msg = payload.rstrip(b"\x00").decode("utf-8", "replace")
+                return b"".join(chunks), msg
+            elif mtype == b"X":
+                raise EOFError
+            else:
+                raise ProtocolViolation(
+                    f"unexpected message {mtype!r} during COPY")
+
+    def _skip_to_sync_and_ready(self) -> None:
+        """Consume messages until Sync (extended-protocol error path)."""
+        while True:
+            mtype, _ = self._read_message()
+            if mtype == b"S":
+                self._ready()
+                return
+            if mtype == b"X":
+                raise EOFError
+
+    def _copy_simple(self, table: str, cols: list[str] | None) -> None:
+        """COPY FROM STDIN over the simple query protocol."""
+        try:
+            columns = self.backend.copy_columns(self.state, table, cols)
+        except Exception as exc:
+            code, message = _pg_error(exc)
+            self._error(code, message)
+            self._ready()
+            return
+        self._send_copy_in_response(len(columns))
+        data, fail_msg = self._read_copy_data()
+        if fail_msg is not None:
+            self._error("57014", fail_msg or "COPY failed by client")
+            self._ready()
+            return
+        try:
+            n = self.backend.execute_copy(self.state, table, columns, data)
+        except Exception as exc:
+            code, message = _pg_error(exc)
+            self._error(code, message)
+            if self.state.in_tx:
+                self.state.tx_failed = True
+            self._ready()
+            return
+        self._send_str(b"C", f"COPY {n}")
+        self._ready()
+
+    def _copy_extended(self, table: str, cols: list[str] | None) -> None:
+        """COPY FROM STDIN over the extended protocol (Execute of COPY)."""
+        try:
+            columns = self.backend.copy_columns(self.state, table, cols)
+        except Exception as exc:
+            code, message = _pg_error(exc)
+            self._error(code, message)
+            self._skip_to_sync_and_ready()
+            return
+        self._send_copy_in_response(len(columns))
+        data, fail_msg = self._read_copy_data()
+        if fail_msg is not None:
+            self._error("57014", fail_msg or "COPY failed by client")
+            self._skip_to_sync_and_ready()
+            return
+        try:
+            n = self.backend.execute_copy(self.state, table, columns, data)
+        except Exception as exc:
+            code, message = _pg_error(exc)
+            self._error(code, message)
+            if self.state.in_tx:
+                self.state.tx_failed = True
+            self._skip_to_sync_and_ready()
+            return
+        self._send_str(b"C", f"COPY {n}")
+        # back to the message loop; the client's Sync gets ReadyForQuery
+
+    # -- COPY TO STDOUT ------------------------------------------------------------
+
+    _COPY_BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
+
+    def _copy_to_simple(self, query: str, fmt: str) -> None:
+        """COPY (query) TO STDOUT over the simple query protocol.
+
+        DuckDB's postgres extension reads all result data this way, in
+        binary format. Runs on the transaction's connection when a
+        transaction is open (sees uncommitted writes), else the read path.
+        """
+        binary = fmt == "binary"
+        try:
+            results = self.backend.execute_batch(self.state, query)
+        except Exception as exc:
+            code, message = _pg_error(exc)
+            self._error(code, message)
+            self._ready()
+            return
+        res = results[-1] if results else Result()
+        oids = _infer_oids(res.columns, res.rows)
+        fmt_code = 1 if binary else 0
+        payload = struct.pack("!Bh", fmt_code, len(res.columns))
+        payload += b"".join(struct.pack("!h", fmt_code)
+                            for _ in res.columns)
+        self._send(b"H", payload)  # CopyOutResponse
+        data = (self._encode_binary_copy(res.rows, oids) if binary
+                else self._encode_text_copy(res.rows))
+        for i in range(0, len(data), 65536):
+            self._send(b"d", data[i:i + 65536])  # CopyData
+        self._send(b"c")  # CopyDone
+        self._send_str(b"C", f"COPY {len(res.rows)}")
+        self._ready()
+
+    def _encode_binary_copy(self, rows: list[tuple], oids: list[int]) -> bytes:
+        """PostgreSQL binary COPY format: signature, flags, rows, trailer."""
+        out = [self._COPY_BINARY_SIGNATURE, struct.pack("!II", 0, 0)]
+        for row in rows:
+            out.append(struct.pack("!h", len(row)))
+            for i, value in enumerate(row):
+                if value is None:
+                    out.append(struct.pack("!i", -1))
+                else:
+                    oid = oids[i] if i < len(oids) else OID_TEXT
+                    data = _encode_binary_value(value, oid)
+                    out.append(struct.pack("!i", len(data)) + data)
+        out.append(struct.pack("!h", -1))  # trailer
+        return b"".join(out)
+
+    @staticmethod
+    def _encode_text_copy(rows: list[tuple]) -> bytes:
+        """PostgreSQL text COPY format: tab-separated, \\N nulls, escapes."""
+        lines = []
+        for row in rows:
+            fields = []
+            for value in row:
+                if value is None:
+                    fields.append("\\N")
+                    continue
+                if isinstance(value, (bytes, bytearray, memoryview)):
+                    s = "\\x" + bytes(value).hex()
+                else:
+                    s = str(value)
+                s = (s.replace("\\", "\\\\").replace("\t", "\\t")
+                     .replace("\n", "\\n").replace("\r", "\\r"))
+                fields.append(s)
+            lines.append("\t".join(fields))
+        return (("\n".join(lines) + "\n") if lines else "").encode("utf-8")
 
     # -- result encoding -----------------------------------------------------------
 
