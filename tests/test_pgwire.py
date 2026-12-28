@@ -213,10 +213,12 @@ class PGClient:
         self._send_msg(b"Q", sql.encode() + b"\x00")
         return self._collect_until_ready()
 
-    def execute_extended(self, sql, params=(), param_oids=None):
+    def execute_extended(self, sql, params=(), param_oids=None,
+                         param_fmts=None):
         """Extended protocol: Parse/Bind/Describe(portal)/Execute/Sync.
 
-        params are sent in text format; param_oids declares their types
+        params are sent in text format unless param_fmts gives per-param
+        format codes (0=text, 1=binary); param_oids declares their types
         (0 = unspecified). Returns (columns, rows, tag).
         """
         param_oids = list(param_oids or [0] * len(params))
@@ -225,13 +227,22 @@ class PGClient:
                  + b"".join(struct.pack("!I", o) for o in param_oids))
         self._send_msg(b"P", parse)
         bind = b"\x00\x00"  # unnamed portal -> unnamed statement
-        bind += struct.pack("!h", 0)  # param formats: none = all text
+        fmts = list(param_fmts) if param_fmts is not None else []
+        if fmts:
+            bind += struct.pack("!h", len(fmts))
+            bind += b"".join(struct.pack("!h", f) for f in fmts)
+        else:
+            bind += struct.pack("!h", 0)  # param formats: none = all text
         bind += struct.pack("!h", len(params))
-        for v in params:
+        for i, v in enumerate(params):
             if v is None:
                 bind += struct.pack("!i", -1)
             else:
-                b = v if isinstance(v, bytes) else str(v).encode()
+                fmt = fmts[i] if i < len(fmts) else (fmts[0] if fmts else 0)
+                if fmt == 1 and isinstance(v, bytes):
+                    b = v
+                else:
+                    b = v if isinstance(v, bytes) else str(v).encode()
                 bind += struct.pack("!i", len(b)) + b
         bind += struct.pack("!h", 0)  # result formats: none = all text
         self._send_msg(b"B", bind)

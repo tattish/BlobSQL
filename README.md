@@ -254,7 +254,10 @@ branch = database within it (no cross-instance branching); schemas
 flattened to `public`; SCRAM-SHA-256 auth with ephemeral startup-injected
 user config and per-database CONNECT grants; simple + extended query
 protocols, explicit transactions, COPY IN/OUT (text + binary), and a
-pg_catalog/information_schema emulation subset; per-request write
+pg_catalog/information_schema emulation subset; declared-type-driven
+result column OIDs with a special-type codec framework (first codec:
+uuid stored as blob16, with text/binary parameter codecs and catalog
+reporting); per-request write
 consistency via the `synchronous_commit` GUC (`SET`/`SET LOCAL`/`SHOW`/
 `RESET`, PostgreSQL semantics — `--wal-sync` sets the connection default to
 `remote_apply`). Verified with psycopg3 and DuckDB (ATTACH over trust and

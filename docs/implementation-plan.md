@@ -65,6 +65,34 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
+- **Typing phase, slice 1: declared-type OIDs + the uuid (blob16) codec.**
+  Result-column OIDs now come from the source columns' declared types
+  where the statement shape is resolvable (simple single-table SELECTs:
+  `*`, column refs, aliases, qualified names — resolved against PRAGMA
+  table_info with a quote/paren-aware analyzer), with value inference as
+  the per-column fallback for expressions, joins, subqueries and CTEs.
+  Empty result sets and NULL-first rows report the declared type instead
+  of text. Special-type codecs live in `src/blobsql/serve/codecs.py`
+  (one codec per type, consulted on the parameter and result paths
+  before the inline scalar handling). First codec: **uuid** (OID 2950,
+  storage blob16) — text params (hyphenated/plain/braced/urn, any case)
+  and binary params (16 bytes) decode to a 16-byte BLOB; results encode
+  to canonical text (and 16 raw bytes in binary COPY); invalid input is
+  22P02; DDL passes `uuid` through and the catalog (`pg_type`,
+  `pg_attribute.atttypid`, `information_schema.columns.data_type`)
+  reports it. Caveat documented: SQL-literal uuid writes store as TEXT
+  (normalized on read, but not WHERE-equal to blob16) — use bind
+  parameters. Agreed direction for later codecs: `numeric` accepts the
+  full pgwire range but maps to SQLite's representable range with a
+  warning at creation; each further special type gets its own codec.
+  Declared OIDs are gated to wire-safe types (bool/int/float/text/
+  bytea/numeric/uuid — those the frontend encodes correctly); date/
+  timestamp/timestamptz declarations fall back to value inference until
+  their codecs land. Bool results encode as PG `t`/`f` text (and one
+  byte binary), in DataRows and both COPY formats. Vector/ANN search
+  deliberately parked (pure-Python-only decision
+  recorded; revisit when needed). Verified by 12 new tests in
+  `tests/test_pgwire_types.py`; full suite 379 passed, 3 skipped.
 - **Per-request consistency through the wire (`synchronous_commit` GUC).**
   `SET`/`SET LOCAL`/`SET SESSION`/`SHOW`/`RESET` for `synchronous_commit`
   with PostgreSQL semantics (bare SET in a transaction = LOCAL; SET LOCAL

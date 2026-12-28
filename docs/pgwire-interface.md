@@ -320,10 +320,45 @@ standard_conforming_strings, client_encoding), `pg_encoding_to_char()`,
 `to_regclass()`, `split_part()`.
 
 **Type mapping** (text result format): int → int8 (20), float → float8
-(701), str → text (25), bytes → bytea (17, `\x` hex), bool → bool (16),
-NULL → length -1. Column OIDs are inferred from the first non-NULL value;
-columns of empty result sets are reported as text. Binary parameter
-decoding supports bool/int2/int4/int8/float4/float8/bytea/string OIDs.
+(701), str → text (25), bytes → bytea (17, `\x` hex), bool → bool (16,
+`t`/`f` text — SQLite stores 0/1), NULL → length -1. Column OIDs come
+from the source columns' **declared types** where the statement shape is
+resolvable (simple single-table SELECTs: `*`, column refs, aliases,
+qualified names), with value inference (first non-NULL value) as the
+fallback for expressions, joins, subqueries and CTEs. Empty result sets
+and NULL-first rows therefore report the declared type instead of text.
+Declared OIDs are gated to **wire-safe types** — those the frontend can
+encode correctly (bool, int, float, text, bytea, numeric, uuid);
+`date`/`timestamp`/`timestamptz` declarations fall back to value
+inference until their own codecs land, so an OID is never emitted for a
+stored format we do not control. Binary parameter decoding supports
+bool/int2/int4/int8/float4/float8/bytea/string OIDs.
+
+**Special-type codecs** (`src/blobsql/serve/codecs.py`, one codec per
+type, consulted on both the parameter and the result path before the
+inline scalar handling). First codec: **uuid** (OID 2950, storage
+**blob16** — a 16-byte BLOB):
+
+- Bind parameters declared as uuid decode from text (hyphenated, plain
+  32-hex, `{braced}`, `urn:uuid:`-prefixed, any case) or binary (exactly
+  16 bytes) to the blob16 form; invalid input is rejected with SQLSTATE
+  `22P02`.
+- Result values encode back to canonical lowercase hyphenated text
+  (and 16 raw bytes in binary COPY); values stored as TEXT (see the
+  caveat below) are normalized on the way out.
+- DDL passes `uuid` through as the declared type; `pg_type`,
+  `pg_attribute.atttypid` and `information_schema.columns.data_type`
+  report it.
+- **Caveat:** uuid values written as SQL string literals store as TEXT
+  (SQLite applies no conversion on literal insert). The read path
+  normalizes them, but they do not compare equal to blob16 values in
+  WHERE clauses — write uuid values through bind parameters (what
+  drivers do).
+- Agreed direction for the next codecs (not yet implemented): `numeric`
+  accepts the full pgwire range on the wire but maps to SQLite's
+  representable range (int64/float64), with a warning at table creation
+  that precision is bounded; each further special type (timestamps,
+  jsonb, ...) gets its own codec module entry.
 
 **Error mapping** (SQLSTATE): unique violation `23505`, foreign key `23503`,
 not-null `23502`, undefined table `42P01`, undefined column `42703`,
@@ -350,6 +385,9 @@ feature not supported `0A000`.
 
 - `RETURNING` (rejected at Parse with `0A000`), binary result formats,
   writable CTEs (`WITH ... INSERT/UPDATE/DELETE`).
+- Type codecs beyond uuid (timestamps, jsonb, numeric, ...) are individual
+  future items; result-column OIDs for unresolvable statement shapes
+  (expressions, joins, CTEs) still rely on value inference.
 - Multi-schema: only `public` exists; schema-qualified names beyond it are
   rejected. The schema→database mapping option is deferred.
 - No admin SQL surface: instance/branch lifecycle goes through the blobsql
@@ -382,5 +420,14 @@ batch atomicity, the background applier thread, 8 concurrent wire writers
 with ground truth read from the store, full-sync mode (`--wal-sync`
 wiring), and the `synchronous_commit` GUC (SHOW/SET/RESET session and
 transaction-scoped semantics, invalid values, per-request ack points —
-`off` acks before fold, `remote_apply` acks after). CI runs the full suite
+`off` acks before fold, `remote_apply` acks after). `tests/test_pgwire_types.py`
+(12 tests) covers the type layer: the uuid codec (text and binary parameters,
+blob16 storage verified via `typeof()`, canonical read-back, 22P02 on invalid
+input, literal-insert normalization), declared-type RowDescription OIDs
+(empty result sets and NULL-first rows keep the declared type; aliases and
+qualified refs resolve; expressions fall back to value inference), catalog
+reporting of uuid, binary COPY of uuid columns, bool columns (OID 16 with
+`t`/`f` text and binary encoding, including COPY), and the wire-safe gate
+(date/timestamp declarations fall back to value inference while the catalog
+still reports the declared type). CI runs the full suite
 on Python 3.13 with no deselected tests.

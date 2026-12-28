@@ -103,6 +103,10 @@ class InvalidStatementSyntax(ServeError):
     sqlstate = "42601"
 
 
+class InvalidTextRepresentation(ServeError):
+    sqlstate = "22P02"
+
+
 class UnknownDatabase(ServeError):
     sqlstate = "3D000"
 
@@ -141,6 +145,10 @@ class Result:
 
     columns: column names (empty for statements returning no rows).
     rows: result rows as Python values (sqlite3 types).
+    col_oids: per-column PostgreSQL type OIDs derived from the source
+        columns' declared types (best-effort; None where the statement
+        shape is not resolvable, so the frontend falls back to value
+        inference for that column).
     tag: command tag, e.g. "SELECT 3" / "INSERT 0 1" / "CREATE TABLE".
     rowcount: sqlite3 cursor rowcount (-1 when not applicable).
     keyword: first keyword of the statement, uppercased.
@@ -148,6 +156,7 @@ class Result:
 
     columns: list[str] = field(default_factory=list)
     rows: list[tuple] = field(default_factory=list)
+    col_oids: list[int | None] = field(default_factory=list)
     tag: str = ""
     rowcount: int = -1
     keyword: str = ""
@@ -371,6 +380,134 @@ def _decl_to_typname(decl: str | None) -> str:
         if key in d:
             return name
     return "bytea" if not d else "numeric"
+
+
+def _decl_to_oid(decl: str | None) -> int | None:
+    """Map a SQLite declared type to a pg type OID, or None when the
+    declared type is empty, matches no known mapping, or maps to an OID
+    whose wire encoding is not yet well-defined (callers then fall back
+    to value inference for that column)."""
+    d = (decl or "").upper()
+    if not d:
+        return None
+    for key, name in Backend._DECL_TYPES:
+        if key in d:
+            oid = Backend._TYPENAME_OID.get(name)
+            # Wire-safe gate: only emit declared OIDs the pgwire frontend
+            # can encode correctly (pgwire.py _encode_value +
+            # codecs.py). date/timestamp/timestamptz fall back to value
+            # inference until their own codecs land - emitting e.g. OID
+            # 1114 for a column whose stored format we do not control
+            # would break clients. Keep in sync with the frontend.
+            if oid in _WIRE_SAFE_OIDS:
+                return oid
+            return None
+    return None
+
+
+# OIDs whose wire encoding is well-defined in the pgwire frontend.
+# Used by _decl_to_oid to gate declared-type OIDs (see there).
+_WIRE_SAFE_OIDS = frozenset({16, 17, 20, 25, 701, 1700, 2950})
+
+
+def _top_level_keyword_pos(sql: str, keyword: str) -> int:
+    """Position of KEYWORD at paren depth 0 outside quotes, else -1."""
+    depth = 0
+    i = 0
+    n = len(sql)
+    kw = keyword.upper()
+    while i < n:
+        ch = sql[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        i += 2
+                        continue
+                    break
+                i += 1
+        elif ch == '"':
+            i += 1
+            while i < n and sql[i] != '"':
+                i += 1
+        elif ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+        elif depth == 0 and (ch.isalpha() or ch == "_"):
+            j = i
+            while j < n and (sql[j].isalnum() or sql[j] in "_$"):
+                j += 1
+            if sql[i:j].upper() == kw:
+                return i
+            i = j
+            continue
+        i += 1
+    return -1
+
+
+def _split_top_level(s: str) -> list[str]:
+    """Split on commas at paren depth 0 outside quotes."""
+    parts: list[str] = []
+    depth = 0
+    buf: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if ch == "'":
+            buf.append(ch)
+            i += 1
+            while i < n:
+                buf.append(s[i])
+                if s[i] == "'":
+                    if i + 1 < n and s[i + 1] == "'":
+                        buf.append(s[i + 1])
+                        i += 2
+                        continue
+                    break
+                i += 1
+        elif ch == '"':
+            buf.append(ch)
+            i += 1
+            while i < n and s[i] != '"':
+                buf.append(s[i])
+                i += 1
+            if i < n:
+                buf.append(s[i])
+        elif ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(depth - 1, 0)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+        i += 1
+    parts.append("".join(buf))
+    return parts
+
+
+_IDENT_RE_SRC = r'(?:"[^"]+"|[A-Za-z_][\w$]*)'
+_COLUMN_REF_RE = re.compile(
+    rf"^\s*(?:{_IDENT_RE_SRC}\s*\.\s*)?({_IDENT_RE_SRC})"
+    rf"(?:\s+(?:AS\s+)?{_IDENT_RE_SRC})?\s*$", re.I)
+_TABLE_REF_RE = re.compile(
+    rf"^\s*({_IDENT_RE_SRC})(?:\s*\.\s*({_IDENT_RE_SRC}))?", re.I)
+_FROM_TAIL_OK_RE = re.compile(
+    r"^\s*(?:WHERE\b|GROUP\b|ORDER\b|LIMIT\b|HAVING\b|UNION\b|"
+    r"INTERSECT\b|EXCEPT\b|WINDOW\b|;|$)", re.I)
+
+
+def _unquote_ident(token: str) -> str:
+    token = token.strip()
+    if token.startswith('"') and token.endswith('"'):
+        return token[1:-1].replace('""', '"')
+    return token
 
 
 def _current_setting(name) -> str | None:
@@ -1089,32 +1226,38 @@ class Backend:
         return [self._dispatch(state, sql, keyword, words, params)]
 
     def describe(self, state: ConnectionState, sql: str,
-                 params: list | None = None) -> tuple[list[str], list[tuple]] | None:
+                 params: list | None = None
+                 ) -> tuple[list[str], list[tuple], list[int | None]] | None:
         """Learn a read statement's result columns by executing it.
 
-        Returns (column names, sample rows for type inference), or None for
-        write-classified statements (the frontend answers NoData). Runs on
-        the transaction's working copy when a transaction is open, so
-        uncommitted writes are visible.
+        Returns (column names, sample rows for type inference,
+        declared-type OIDs), or None for write-classified statements (the
+        frontend answers NoData). Runs on the transaction's working copy
+        when a transaction is open, so uncommitted writes are visible.
         """
         if first_keyword(sql) not in READ_KEYWORDS:
             return None
         if state.in_tx:
             self._prepare_catalog(state.tx_conn, sql, state)
-            cur = state.tx_conn.execute(rewrite_sql(sql),
-                                        params or ())
+            rewritten = rewrite_sql(sql)
+            cur = state.tx_conn.execute(rewritten, params or ())
             rows = cur.fetchmany(8)
             cols = [d[0] for d in cur.description] if cur.description else []
-            return cols, rows
+            oids = (self._declared_col_oids(state.tx_conn, rewritten, cols)
+                    if cols else [])
+            return cols, rows, oids
         reader = Reader(state.container, state.db_name, self._snapdir(state))
         conn = reader.connect()
         self._prepare_conn(conn, state.wire_name)
         try:
             self._prepare_catalog(conn, sql, state)
-            cur = conn.execute(rewrite_sql(sql), params or ())
+            rewritten = rewrite_sql(sql)
+            cur = conn.execute(rewritten, params or ())
             rows = cur.fetchmany(8)
             cols = [d[0] for d in cur.description] if cur.description else []
-            return cols, rows
+            oids = (self._declared_col_oids(conn, rewritten, cols)
+                    if cols else [])
+            return cols, rows, oids
         finally:
             conn.close()
 
@@ -1229,7 +1372,7 @@ class Backend:
     _BASE_TYPES = ((16, "bool"), (17, "bytea"), (20, "int8"), (21, "int2"),
                    (23, "int4"), (25, "text"), (700, "float4"), (701, "float8"),
                    (1043, "varchar"), (1082, "date"), (1114, "timestamp"),
-                   (1184, "timestamptz"), (1700, "numeric"))
+                   (1184, "timestamptz"), (1700, "numeric"), (2950, "uuid"))
     _TYPENAME_OID = {name: oid for oid, name in _BASE_TYPES}
     _TYPENAME_DATA_TYPE = {
         "bool": "boolean", "bytea": "bytea", "int8": "bigint",
@@ -1238,10 +1381,11 @@ class Backend:
         "varchar": "character varying", "date": "date",
         "timestamp": "timestamp without time zone",
         "timestamptz": "timestamp with time zone", "numeric": "numeric",
+        "uuid": "uuid",
     }
     # SQLite declared-type substring -> pg typname (checked in order).
-    _DECL_TYPES = (("TIMESTAMPTZ", "timestamptz"), ("BOOL", "bool"),
-                   ("TIMESTAMP", "timestamp"), ("DATE", "date"),
+    _DECL_TYPES = (("UUID", "uuid"), ("TIMESTAMPTZ", "timestamptz"),
+                   ("BOOL", "bool"), ("TIMESTAMP", "timestamp"), ("DATE", "date"),
                    ("INT", "int8"), ("CHAR", "text"), ("CLOB", "text"),
                    ("TEXT", "text"), ("REAL", "float8"), ("FLOA", "float8"),
                    ("DOUB", "float8"), ("BLOB", "bytea"),
@@ -1488,16 +1632,92 @@ class Backend:
             session.commit()
             return results
 
+    def _declared_col_oids(self, conn: sqlite3.Connection, sql: str,
+                           columns: list[str]) -> list[int | None]:
+        """Best-effort per-column pg OIDs from declared column types.
+
+        Resolves simple single-table SELECTs (``SELECT *`` / ``col`` /
+        ``t.col`` / ``col AS alias`` ``FROM t [WHERE ...]``) against
+        PRAGMA table_info; any other shape (expressions, joins,
+        subqueries, CTEs) yields None entries so the frontend falls back
+        to value inference for those columns.
+        """
+        none: list[int | None] = [None] * len(columns)
+
+        def q(name: str) -> str:
+            return '"' + name.replace('"', '""') + '"'
+
+        s = _strip_leading_comments(sql)
+        m = re.match(r"(?is)^\s*SELECT\s+(?:DISTINCT\s+|ALL\s+)?", s)
+        if not m:
+            return none
+        rest = s[m.end():]
+        fi = _top_level_keyword_pos(rest, "FROM")
+        if fi < 0:
+            return none
+        select_list, from_rest = rest[:fi], rest[fi + 4:]
+        tm = _TABLE_REF_RE.match(from_rest)
+        if not tm:
+            return none
+        tail = from_rest[tm.end():]
+        # an optional table alias may follow; then only clause keywords
+        alias = re.match(rf"^\s+{_IDENT_RE_SRC}", tail)
+        if alias and not _FROM_TAIL_OK_RE.match(tail):
+            tail = tail[alias.end():]
+        if not _FROM_TAIL_OK_RE.match(tail):
+            return none
+        table = _unquote_ident(tm.group(2) or tm.group(1))
+        schema = (_unquote_ident(tm.group(1)) if tm.group(2) else None)
+        try:
+            if schema:
+                pragma = f"PRAGMA {q(schema)}.table_info({q(table)})"
+            else:
+                pragma = f"PRAGMA table_info({q(table)})"
+            info = conn.execute(pragma).fetchall()
+        except sqlite3.Error:
+            return none
+        if not info:
+            return none
+        decls = {row[1].lower(): row[2] for row in info}
+        order = [row[1] for row in info]
+        sources: list[str | None] = []
+        for item in _split_top_level(select_list):
+            item = item.strip()
+            if not item:
+                return none
+            if item == "*" or re.fullmatch(
+                    rf"{_IDENT_RE_SRC}\s*\.\s*\*", item):
+                sources.extend(order)
+                continue
+            cm = _COLUMN_REF_RE.match(item)
+            if not cm:
+                sources.append(None)  # expression: value-inference fallback
+                continue
+            sources.append(_unquote_ident(cm.group(1)))
+        if len(sources) != len(columns):
+            return none
+        out: list[int | None] = []
+        for src in sources:
+            if src is None:
+                out.append(None)
+                continue
+            decl = decls.get(src.lower())
+            out.append(_decl_to_oid(decl) if decl is not None else None)
+        return out
+
     def _run_one(self, conn: sqlite3.Connection, stmt: str, keyword: str,
                  params: list | None = None,
                  state: ConnectionState | None = None) -> Result:
         if state is not None:
             self._prepare_catalog(conn, stmt, state)
-        cur = conn.execute(rewrite_sql(stmt),
+        rewritten = rewrite_sql(stmt)
+        cur = conn.execute(rewritten,
                            params if params is not None else ())
         rows = cur.fetchall() if cur.description else []
         columns = [d[0] for d in cur.description] if cur.description else []
-        return Result(columns=columns, rows=rows,
+        col_oids = (self._declared_col_oids(conn, rewritten, columns)
+                    if columns else [])
+        return Result(columns=columns, rows=rows, col_oids=col_oids,
                       tag=self._tag(stmt, keyword, cur, rows),
                       rowcount=cur.rowcount, keyword=keyword)
 

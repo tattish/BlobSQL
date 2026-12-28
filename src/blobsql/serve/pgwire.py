@@ -28,8 +28,12 @@ schema-qualified names.
 Type mapping (SQLite value -> PostgreSQL OID, text format):
 int -> int8 (20), float -> float8 (701), str -> text (25),
 bytes -> bytea (17, "\\x" hex encoding), NULL -> text with length -1.
-Column OIDs are inferred from the first non-NULL value of each column;
-columns of empty result sets are reported as text.
+Column OIDs come from the source columns' declared types where the
+statement shape is resolvable (simple single-table SELECTs), with value
+inference (first non-NULL value) as the fallback for expressions, joins
+and empty result sets of unresolvable shapes. Special types with real
+wire<->storage conversion (uuid -> blob16) live in codecs.py, one codec
+each, consulted on both the parameter and the result path.
 """
 
 from __future__ import annotations
@@ -47,6 +51,7 @@ from ..writer import WalSnapshotStale
 from . import (Backend, ConnectionState, InsufficientPrivilege, Result,
                ServeError, UnknownDatabase, UnsupportedStatement,
                first_keyword, parse_copy_from_stdin, parse_copy_to_stdout)
+from .codecs import OID_UUID, SPECIAL_CODECS
 from .scram import MECHANISM as SCRAM_MECHANISM
 from .scram import ScramError, ScramServerSession
 
@@ -69,7 +74,6 @@ OID_DATE = 1082
 OID_TIMESTAMP = 1114
 OID_TIMESTAMPTZ = 1184
 OID_NUMERIC = 1700
-OID_UUID = 2950
 OID_JSONB = 3802
 
 _TYPLEN = {OID_BOOL: 1, OID_BYTEA: -1, OID_INT2: 2, OID_INT4: 4, OID_INT8: 8,
@@ -79,7 +83,7 @@ _TYPLEN = {OID_BOOL: 1, OID_BYTEA: -1, OID_INT2: 2, OID_INT4: 4, OID_INT8: 8,
 
 _INT_OIDS = {OID_INT2, OID_INT4, OID_INT8}
 _FLOAT_OIDS = {OID_FLOAT4, OID_FLOAT8, OID_NUMERIC}
-_STRING_OIDS = {OID_TEXT, OID_VARCHAR, OID_UUID, OID_JSONB, OID_DATE,
+_STRING_OIDS = {OID_TEXT, OID_VARCHAR, OID_JSONB, OID_DATE,
                 OID_TIMESTAMP, OID_TIMESTAMPTZ}
 
 
@@ -230,6 +234,9 @@ def decode_param(raw: bytes | None, fmt: int, oid: int):
     """Decode one Bind parameter value (text or binary format) to Python."""
     if raw is None:
         return None
+    codec = SPECIAL_CODECS.get(oid)
+    if codec is not None:
+        return codec.decode_param(raw, fmt)
     if fmt == 0:  # text
         s = raw.decode("utf-8", "replace")
         if oid in _INT_OIDS:
@@ -266,6 +273,12 @@ def decode_param(raw: bytes | None, fmt: int, oid: int):
 
 def _encode_value(value, oid: int) -> bytes:
     """Encode a Python value in PostgreSQL text format for the given OID."""
+    codec = SPECIAL_CODECS.get(oid)
+    if codec is not None:
+        return codec.encode_text(value)
+    if oid == OID_BOOL:
+        # PostgreSQL bool text output is 't'/'f' (SQLite stores 0/1)
+        return b"t" if value else b"f"
     if oid == OID_BYTEA and isinstance(value, (bytes, bytearray, memoryview)):
         return b"\\x" + bytes(value).hex().encode()
     if oid == OID_FLOAT8:
@@ -279,6 +292,9 @@ def _encode_value(value, oid: int) -> bytes:
 
 def _encode_binary_value(value, oid: int) -> bytes:
     """Encode a Python value in PostgreSQL binary format for the given OID."""
+    codec = SPECIAL_CODECS.get(oid)
+    if codec is not None:
+        return codec.encode_binary(value)
     if oid == OID_BOOL:
         return b"\x01" if value else b"\x00"
     if oid == OID_INT2:
@@ -318,6 +334,20 @@ def _infer_oids(columns: list[str], rows: list[tuple]) -> list[int]:
             break
         oids.append(oid)
     return oids
+
+
+def _resolve_oids(columns: list[str], rows: list[tuple],
+                  col_oids: list[int | None] | None) -> list[int]:
+    """Per-column OIDs: declared-type OIDs where the backend resolved
+    them, value inference everywhere else."""
+    inferred = _infer_oids(columns, rows)
+    if not col_oids:
+        return inferred
+    out: list[int] = []
+    for i in range(len(columns)):
+        declared = col_oids[i] if i < len(col_oids) else None
+        out.append(declared if declared is not None else inferred[i])
+    return out
 
 
 class PGHandler:
@@ -616,7 +646,7 @@ class PGHandler:
     def _send_result(self, res: Result) -> None:
         """Simple protocol: RowDescription + DataRows + CommandComplete."""
         if res.columns:
-            oids = _infer_oids(res.columns, res.rows)
+            oids = _resolve_oids(res.columns, res.rows, res.col_oids)
             self._send_row_description(res.columns, oids)
             self._send_data_rows(res.rows, oids)
         self._send_str(b"C", res.tag)
@@ -733,11 +763,11 @@ class PGHandler:
         if not described:
             self._send(b"n")
             return
-        cols, sample_rows = described
+        cols, sample_rows, col_oids = described
         if not cols:
             self._send(b"n")
             return
-        oids = _infer_oids(cols, sample_rows)
+        oids = _resolve_oids(cols, sample_rows, col_oids)
         self._send_row_description(cols, oids)
 
     def _msg_execute(self, payload: bytes) -> None:
@@ -754,7 +784,7 @@ class PGHandler:
         results = self.backend.execute_one(self.state, stmt["sql"], params)
         for res in results:
             if res.columns:
-                oids = _infer_oids(res.columns, res.rows)
+                oids = _resolve_oids(res.columns, res.rows, res.col_oids)
                 self._send_data_rows(res.rows, oids)
             self._send_str(b"C", res.tag)
 
@@ -879,14 +909,14 @@ class PGHandler:
             self._ready()
             return
         res = results[-1] if results else Result()
-        oids = _infer_oids(res.columns, res.rows)
+        oids = _resolve_oids(res.columns, res.rows, res.col_oids)
         fmt_code = 1 if binary else 0
         payload = struct.pack("!Bh", fmt_code, len(res.columns))
         payload += b"".join(struct.pack("!h", fmt_code)
                             for _ in res.columns)
         self._send(b"H", payload)  # CopyOutResponse
         data = (self._encode_binary_copy(res.rows, oids) if binary
-                else self._encode_text_copy(res.rows))
+                else self._encode_text_copy(res.rows, oids))
         for i in range(0, len(data), 65536):
             self._send(b"d", data[i:i + 65536])  # CopyData
         self._send(b"c")  # CopyDone
@@ -909,17 +939,20 @@ class PGHandler:
         return b"".join(out)
 
     @staticmethod
-    def _encode_text_copy(rows: list[tuple]) -> bytes:
+    def _encode_text_copy(rows: list[tuple], oids: list[int]) -> bytes:
         """PostgreSQL text COPY format: tab-separated, \\N nulls, escapes."""
         lines = []
         for row in rows:
             fields = []
-            for value in row:
+            for i, value in enumerate(row):
                 if value is None:
                     fields.append("\\N")
                     continue
+                oid = oids[i] if i < len(oids) else OID_TEXT
                 if isinstance(value, (bytes, bytearray, memoryview)):
                     s = "\\x" + bytes(value).hex()
+                elif oid == OID_BOOL:
+                    s = "t" if value else "f"  # PG bool text is t/f
                 else:
                     s = str(value)
                 s = (s.replace("\\", "\\\\").replace("\t", "\\t")
