@@ -230,6 +230,9 @@ DuckDB (ATTACH over trust and SCRAM).
 
 Full design and the supported-functionality list:
 [docs/pgwire-interface.md](docs/pgwire-interface.md).
+Next implementation phases (emulator atomicity fix, WAL-based write
+process through `serve`, Saman Lakebase redesign):
+[docs/implementation-plan.md](docs/implementation-plan.md).
 
 ## License
 
