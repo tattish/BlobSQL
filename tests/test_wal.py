@@ -430,17 +430,20 @@ def test_wal_crash_recovery(fs_container, tmp_path):
 
 # -- Concurrent writers -------------------------------------------------------
 #
-# The two tests below are marked multiwriter_flaky: they fail intermittently
-# (~30% of runs, reproduced on Python 3.11/3.12) with rows missing even
-# though every writer thread reported success - a pre-existing lost-row race
-# in the multi-writer WAL append/stale-delete/apply interplay (or in the
-# _wal_insert_with_retry helper's IntegrityError early-return assumption).
-# Multi-writer WAL is outside the supported single-writer topology for now;
-# the root-cause fix is the first item of the long-term multi-writer
-# backlog. The tests are deselected in CI (.github/workflows/tests.yml)
-# but still run locally: python -m pytest tests/ -m multiwriter_flaky
+# These tests previously failed intermittently (~30% of runs) with rows
+# missing even though every writer thread reported success. Root causes,
+# fixed together: (1) the fs:// emulator wrote its `current` pointer
+# non-atomically, so concurrent readers saw torn/stale pointers (spurious
+# NotFound, stale manifest reads) - now written via temp file + os.replace;
+# (2) the WAL staleness check compared only pending-entry pairs, so an
+# applier folding entries between a writer's append and its check was
+# invisible (missed conflicts, or spurious retraction of an
+# already-durable write followed by a duplicating retry) - the check is
+# now aware of the manifest's applied ring; (3) the append + check +
+# retract now runs as one critical section under the container lock, which
+# apply_wal holds for its whole run, so an in-process applier cannot fold
+# an entry in that window. Verified stable over 40 consecutive runs.
 
-@pytest.mark.multiwriter_flaky
 def test_concurrent_wal_writers_no_lost_updates(fs_container, tmp_path):
     """20 concurrent WAL writers; all rows must be present after apply."""
     c = fs_container
@@ -465,7 +468,6 @@ def test_concurrent_wal_writers_no_lost_updates(fs_container, tmp_path):
     assert total == sum(range(N)), f"expected sum {sum(range(N))}, got {total}"
 
 
-@pytest.mark.multiwriter_flaky
 def test_concurrent_wal_writers_reader_sees_all_before_apply(fs_container, tmp_path):
     """Reader with WAL tail sees all concurrent writes before apply."""
     c = fs_container

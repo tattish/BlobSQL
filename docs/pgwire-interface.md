@@ -18,17 +18,18 @@ blobsql — see [instances-and-branching.md](instances-and-branching.md).
   committed data; configuration (users, instance map) is ephemeral,
   startup-injected config.
 - **Multi-writer functions; single-writer is a deployment guide, not a
-  hard constraint.** Writers serialize per database on a store-side lease:
-  competitors wait (poll every 0.5 s, up to `lease_wait`, default 60 s)
-  and then fail cleanly with `55P03` — no lost updates. Verified with
-  concurrent clients through the wire, both within one server process and
-  across two server processes on the same store, with the ground truth
-  read directly from the store. Single-machine deployments are common,
-  which is why the defaults lean single-writer (an explicit
-  transaction holds the lease for its whole BEGIN..COMMIT span, TTL
-  3600 s). Non-serialized concurrency (WAL-mode appends in the server,
-  tablespace-aware leasing, lease-wait tuning, more extensive
-  multi-writer testing) is long-term backlog.
+  hard constraint.** Phase 1 (default): writers serialize per database on
+  a store-side lease — competitors wait (poll every 0.5 s, up to
+  `lease_wait`, default 60 s) and then fail cleanly with `55P03` — no lost
+  updates. Verified with concurrent clients through the wire, both within
+  one server process and across two server processes on the same store,
+  with the ground truth read directly from the store. Single-machine
+  deployments are common, which is why the defaults lean single-writer
+  (an explicit transaction holds the lease for its whole BEGIN..COMMIT
+  span, TTL 3600 s). Phase 2 (`serve --wal`, see "WAL write mode" below):
+  non-serialized writers append WAL entries; verified with concurrent
+  wire writers through one server with the background applier running,
+  ground truth read from the store.
 - **Only the features needed now.** The compatibility suite lives with
   the consuming project; this doc lists what is implemented and what is
   deliberately not.
@@ -62,6 +63,63 @@ Reads run on the blobsql read path (no lease, snapshot cache through the
 block cache); writes run on the serverless write path with
 `consistency="strong"` (a committed write is visible to a fresh poll before
 the commit returns, so the next connection sees it).
+
+## WAL write mode (`serve --wal`)
+
+Phase 2 writes through the wire: instead of lease + manifest CAS, every
+write appends a WAL entry (`_wal/<db>/<seq:020d>.json`, create-if-absent
+PUT — no lease, no CAS) and returns; a serverless applier folds pending
+entries into the manifest in batches. Readers fold the pending WAL tail,
+so a committed write is visible to the next read immediately, before the
+applier runs.
+
+```
+blobsql --store fs:///data/app serve --wal --port 5432
+# options: --wal-apply-interval SECONDS (default 2; 0 = no background
+#   applier, drive ticks with `blobsql apply` or another process)
+#          --wal-self-apply N (opportunistic self-apply threshold)
+#          --wal-max-retries N (internal retries of an autocommit write
+#   that keeps losing the snapshot race; default 10)
+```
+
+Semantics per write path:
+
+- **Autocommit writes and COPY** run as one WAL entry per batch (same
+  atomicity as the Phase-1 single manifest commit). They use delta entries
+  (sparse overrides against the effective-state snapshot) so a concurrent
+  writer is *detected* instead of clobbered. Snapshot races
+  (`WalSnapshotStale`) and `IntegrityError` from a concurrent pending row
+  are retried internally, bounded by `--wal-max-retries`; exhaustion
+  surfaces as `40001`.
+- **Explicit transactions** are optimistic: BEGIN takes no lease and
+  snapshots the effective state; statements run on that working copy
+  (repeatable-read within the transaction); COMMIT appends one entry. If a
+  concurrent writer raced the transaction, COMMIT fails with SQLSTATE
+  `40001` (serialization failure), the transaction is rolled back, and the
+  client retries the whole transaction — standard PostgreSQL behavior.
+- **The background applier** (`WalApplier`) ticks every
+  `--wal-apply-interval` seconds over every known database, skipping
+  databases with no pending entries (no lease taken when idle). It is
+  stateless and crash-safe: if the server dies, entries stay pending,
+  readers still see them, and the next tick (this server, another process,
+  or `blobsql apply`) folds them.
+
+Engine-level hardening that this mode relies on (also benefiting the CLI
+`--wal` path): the staleness check is aware of the manifest's applied ring
+(an applier folding entries between a writer's append and its check is
+detected, and a folded entry is never mistaken for a retraction), and the
+append + check + retract runs as one critical section under the container
+lock, which `apply_wal` holds for its whole run — so an in-process
+applier cannot fold an entry in that window.
+
+Limits: do not run Phase-1 and WAL writers against the same database
+concurrently (WAL sessions take no lease, so the Phase-1 lease does not
+serialize them); a cross-process applier does not share the container
+lock, so the narrow append→check window remains (detected by the
+ring-aware check; full closure is backlog item 2 in
+[implementation-plan.md](implementation-plan.md)); every committed write
+appends one chain entry, so run `blobsql compact` periodically like any
+delta-mode usage.
 
 ## Instance model (hosted, branchable databases)
 
@@ -235,12 +293,15 @@ feature not supported `0A000`.
   rejected. The schema→database mapping option is deferred.
 - No admin SQL surface: instance/branch lifecycle goes through the blobsql
   API/CLI (`create`, `copy`, `delete`), not through the wire protocol.
-- The server uses Phase-1 write sessions; WAL-mode integration in the
-  server, tablespace-aware leasing, and lease-wait tuning are backlog.
-- Non-serialized multi-writer concurrency (WAL-mode appends through the
-  server) is backlog; lease-serialized multi-writer is verified (see
-  above). Note also that the `fs://` test emulator's concurrency semantics
-  differ from real object stores — see
+- The server defaults to Phase-1 write sessions; WAL mode is opt-in
+  (`serve --wal`, see above). Tablespace-aware leasing through the wire
+  (restricting a session to the tables a statement touches) is backlog.
+- Mixed write modes: Phase-1 and WAL writers must not write the same
+  database concurrently (WAL sessions take no lease). Sequential interop
+  is supported and tested at engine level.
+- The `fs://` test emulator's concurrency semantics still differ from
+  real object stores in lower-risk ways (per-instance version-id
+  counters, `list()` pairing) — see
   [fs-backend-concurrency.md](fs-backend-concurrency.md) before
   interpreting `fs://` concurrency test failures.
 
@@ -253,4 +314,9 @@ handshakes (success, wrong password, unknown user, precomputed verifier,
 default password), CONNECT grants, instance routing/isolation/`pg_database`
 listing, the root-prefix router, and the durability property (writes
 committed through the server are read straight from the container,
-bypassing the server). CI runs the suite on Python 3.13.
+bypassing the server). `tests/test_serve_wal.py` (8 tests) covers WAL mode
+through the wire: tail-fold visibility before apply, explicit transactions
+(COMMIT/ROLLBACK and the 40001 conflict), COPY, the extended protocol,
+batch atomicity, the background applier thread, and 8 concurrent wire
+writers with ground truth read from the store. CI runs the full suite on
+Python 3.13 with no deselected tests.

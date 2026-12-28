@@ -4,7 +4,9 @@ A frontend serves blobsql databases over a network wire protocol so standard
 clients can connect. Frontends are strictly additive: the SQLite CLI and
 Python API are unchanged, and every write still goes through the normal
 serverless writer path (lease -> local SQLite -> block upload -> atomic
-manifest CAS on the object store). Durability therefore stays entirely a
+manifest CAS on the object store; with ``wal=True`` writes instead append
+WAL entries - no lease, no CAS - that a serverless applier folds in later).
+Durability therefore stays entirely a
 property of the storage backend - a frontend process holds no authoritative
 state, so it can be killed at any moment without losing committed data.
 
@@ -54,9 +56,10 @@ import traceback
 from dataclasses import dataclass, field
 
 from ..backends import StorageError, store_from_uri
-from ..engine import Container, ManifestError, open_container
+from ..engine import (Container, LeaseError, ManifestError, WriteConflict,
+                      open_container)
 from ..reader import Reader
-from ..writer import WriteSession
+from ..writer import WalSnapshotStale, WriteSession
 from .scram import ScramVerifier, parse_verifier, verifier_from_password
 
 # Statements whose first keyword is one of these run on the read path (no
@@ -452,6 +455,11 @@ class InstanceRouter:
         """Names for the startup banner."""
         raise NotImplementedError
 
+    def containers(self) -> list[Container]:
+        """All containers this router can route to (for background jobs
+        such as the WAL applier)."""
+        raise NotImplementedError
+
 
 class SingleContainerRouter(InstanceRouter):
     """Legacy mode: one container; the PG database name is the blobsql
@@ -475,6 +483,9 @@ class SingleContainerRouter(InstanceRouter):
 
     def list_visible(self) -> list[str]:
         return self.container.list_databases()
+
+    def containers(self) -> list[Container]:
+        return [self.container]
 
 
 class InstanceMapRouter(InstanceRouter):
@@ -528,6 +539,9 @@ class InstanceMapRouter(InstanceRouter):
     def list_visible(self) -> list[str]:
         return sorted(self.instances)
 
+    def containers(self) -> list[Container]:
+        return list(self.instances.values())
+
 
 class RootPrefixRouter(InstanceMapRouter):
     """Instance mode with a store root URI: instance containers are opened
@@ -579,6 +593,10 @@ class RootPrefixRouter(InstanceMapRouter):
 
     def list_visible(self) -> list[str]:
         return [f"{self.root_uri}/*"]
+
+    def containers(self) -> list[Container]:
+        with self._lock:
+            return list(self.instances.values())
 
 
 @dataclass
@@ -666,13 +684,36 @@ class Backend:
     (the control plane); the server holds no authoritative state.
     default_password: password accepted for any user not in ``users``
     (used when the operator configures one shared password).
+    wal: Phase 2 WAL write mode. Write sessions append WAL entries (no
+    lease, no manifest CAS) instead of committing the manifest directly;
+    a serverless applier (:class:`WalApplier`, another process, or the
+    ``blobsql apply`` CLI) folds pending entries into the manifest.
+    Readers fold the pending WAL tail, so a committed write is visible to
+    the next read immediately. Autocommit writes retry internally on
+    snapshot staleness; an explicit transaction whose COMMIT races a
+    concurrent writer fails with SQLSTATE 40001 (serialization failure)
+    and the client retries the whole transaction, as in PostgreSQL.
+    Do not run Phase 1 and WAL writers against the same database
+    concurrently: WAL sessions take no lease, so the Phase 1 lease does
+    not serialize them.
+    wal_self_apply: opportunistic self-apply threshold passed to write
+    sessions (0 = never).
+    wal_max_retries: bounded internal retries of an autocommit WAL write
+    that keeps losing the snapshot race (then the client gets 40001).
+    lease_wait / tx_lease_ttl: Phase 1 lease tuning - wait up to
+    lease_wait seconds for a contested lease, and hold the explicit-
+    transaction lease with tx_lease_ttl TTL. Unused in WAL mode (WAL
+    sessions take no lease).
     """
 
     def __init__(self, container: Container | None = None,
                  snapshot_dir: str = "", auth: str = "trust",
                  users: dict | None = None,
                  default_password: str | None = None,
-                 router: InstanceRouter | None = None):
+                 router: InstanceRouter | None = None,
+                 wal: bool = False, wal_self_apply: int = 0,
+                 wal_max_retries: int = 10, lease_wait: float = 60.0,
+                 tx_lease_ttl: float = TX_LEASE_TTL):
         if router is None:
             if container is None:
                 raise ValueError(
@@ -686,6 +727,11 @@ class Backend:
         self.users = {name: _user_entry(u)
                       for name, u in (users or {}).items()}
         self.default_password = default_password
+        self.wal = wal
+        self.wal_self_apply = wal_self_apply
+        self.wal_max_retries = max(1, wal_max_retries)
+        self.lease_wait = lease_wait
+        self.tx_lease_ttl = tx_lease_ttl
 
     # -- identity / catalog / auth ------------------------------------------
 
@@ -743,10 +789,18 @@ class Backend:
         if state.in_tx:
             raise DuplicateTransaction(
                 "there is already a transaction in progress")
+        # WAL mode: no lease at BEGIN - the session snapshots the effective
+        # state (committed tip + pending WAL tail) and COMMIT appends one
+        # WAL entry optimistically. A concurrent writer between BEGIN and
+        # COMMIT makes the commit fail with WalSnapshotStale (SQLSTATE
+        # 40001); the client retries the whole transaction.
         session = WriteSession(state.container, state.db_name,
                                owner=state.user or None,
                                consistency="strong",
-                               lease_ttl=TX_LEASE_TTL)
+                               lease_ttl=self.tx_lease_ttl,
+                               lease_wait=self.lease_wait,
+                               wal=self.wal, delta=self.wal,
+                               wal_self_apply_threshold=self.wal_self_apply)
         session.__enter__()
         state.tx = session
         state.tx_conn = session.connect()
@@ -804,6 +858,48 @@ class Backend:
         return "ROLLBACK"
 
     # -- execution -------------------------------------------------------------
+
+    def _wal_write(self, state: ConnectionState, run) -> None:
+        """Run ``run(conn)`` inside one WAL-mode write session and append
+        one WAL entry for the whole unit of work (same atomicity as the
+        Phase 1 single manifest commit).
+
+        Bounded internal retry: a concurrent writer may append entries our
+        snapshot did not see (WalSnapshotStale - our entry is deleted
+        before the raise, so retrying is safe), or our snapshot may include
+        a concurrent pending row that its writer later retracts
+        (IntegrityError). Nothing has been returned to the client yet, so
+        re-executing the whole unit of work on a fresh snapshot is safe.
+        Explicit transactions do NOT use this helper: their client has
+        already seen intermediate results, so a staleness conflict
+        surfaces as SQLSTATE 40001 and the client retries the transaction.
+        """
+        for attempt in range(self.wal_max_retries):
+            try:
+                with WriteSession(state.container, state.db_name,
+                                  owner=state.user or None,
+                                  consistency="strong",
+                                  wal=True, delta=True,
+                                  wal_self_apply_threshold=self.wal_self_apply
+                                  ) as session:
+                    conn = session.connect()
+                    self._prepare_conn(conn, state.wire_name)
+                    try:
+                        result = run(conn)
+                        conn.commit()
+                    finally:
+                        conn.close()
+                    session.commit()
+                    return result
+            except WalSnapshotStale:
+                continue
+            except sqlite3.IntegrityError:
+                if attempt + 1 >= self.wal_max_retries:
+                    raise
+                continue
+        raise WriteConflict(
+            f"WAL write to {state.db_name!r} kept losing the snapshot "
+            f"race after {self.wal_max_retries} retries")
 
     def execute_batch(self, state: ConnectionState, sql: str) -> list[Result]:
         """Execute a simple-protocol query string (possibly multi-statement).
@@ -939,9 +1035,15 @@ class Backend:
         if state.in_tx:
             self._insert_rows(state.tx_conn, table, columns, rows)
             return len(rows)
+        if self.wal:
+            self._wal_write(
+                state,
+                lambda conn: self._insert_rows(conn, table, columns, rows))
+            return len(rows)
         with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
-                          consistency="strong") as session:
+                          consistency="strong",
+                          lease_wait=self.lease_wait) as session:
             conn = session.connect()
             self._prepare_conn(conn, state.wire_name)
             try:
@@ -1217,9 +1319,19 @@ class Backend:
         # consistency="strong": a committed write is visible to a fresh
         # poll before the commit returns, so the next connection sees it
         # (read-your-writes across connections).
+        if self.wal:
+            # WAL mode: one WAL entry per batch, appended optimistically
+            # (delta entry against the effective-state snapshot, so a
+            # concurrent writer is detected instead of clobbered).
+            return self._wal_write(
+                state,
+                lambda conn: [self._run_one(conn, s, kw, p, state=state)
+                              for s, kw, p in zip(statements, keywords,
+                                                  params_list)])
         with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
-                          consistency="strong") as session:
+                          consistency="strong",
+                          lease_wait=self.lease_wait) as session:
             conn = session.connect()
             self._prepare_conn(conn, state.wire_name)
             try:
@@ -1257,6 +1369,68 @@ class Backend:
             words = lead_words(stmt, 2)
             return " ".join(words) if words else keyword
         return keyword
+
+
+class WalApplier:
+    """Background serverless applier for WAL-mode frontends.
+
+    On a fixed interval, folds every known database's pending WAL entries
+    into the manifest (one lease + one manifest CAS commit per non-empty
+    database). Stateless and crash-safe: :meth:`Container.apply_wal`
+    re-reads everything from storage on each tick, so if the process dies
+    the entries simply stay pending - readers still see them via WAL-tail
+    folding, and the next tick (this thread, another process, or the
+    ``blobsql apply`` CLI) folds them. Databases with no pending entries
+    are skipped without taking a lease.
+    """
+
+    def __init__(self, backend: Backend, interval: float = 2.0):
+        if interval <= 0:
+            raise ValueError("wal apply interval must be positive")
+        self.backend = backend
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def tick(self) -> dict:
+        """One applier pass over every known database; returns stats."""
+        stats = {"databases": 0, "applied": 0, "errors": 0}
+        for container in self.backend.router.containers():
+            try:
+                container.refresh_if_changed()
+                db_names = container.list_databases()
+            except Exception:
+                stats["errors"] += 1
+                traceback.print_exc()
+                continue
+            for db_name in db_names:
+                stats["databases"] += 1
+                try:
+                    if not container.wal_pending(db_name):
+                        continue  # idle: no lease taken
+                    result = container.apply_wal(db_name)
+                    stats["applied"] += result.get("applied", 0)
+                except LeaseError:
+                    pass  # another applier holds the lease; next tick
+                except Exception:
+                    stats["errors"] += 1
+                    traceback.print_exc()
+        return stats
+
+    def _run(self) -> None:
+        while not self._stop.wait(self.interval):
+            self.tick()
+
+    def start(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+            self._thread = None
 
 
 class Server:

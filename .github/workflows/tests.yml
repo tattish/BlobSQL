@@ -20,8 +20,4 @@ jobs:
         run: uv sync --extra test --locked
 
       - name: Run tests
-        # multiwriter_flaky tests are deselected: pre-existing intermittent
-        # lost-row race in the multi-writer WAL path (outside the supported
-        # single-writer topology; root-cause fix in the long-term backlog).
-        # They still run locally: python -m pytest tests/ -m multiwriter_flaky
-        run: uv run --no-sync python -m pytest tests/ -q -m "not multiwriter_flaky"
+        run: uv run --no-sync python -m pytest tests/ -q

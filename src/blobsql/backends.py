@@ -184,6 +184,30 @@ class FileSystemBackend(BlobStore):
         except FileNotFoundError:
             return None
 
+    def _write_current(self, key: str, value: str) -> None:
+        """Atomically replace the `current` pointer (temp file + os.replace).
+
+        Lock-free readers then always see a complete old-or-new pointer,
+        matching real object stores. A non-atomic truncate+write lets
+        concurrent readers see torn pointers (spurious NotFound, stale or
+        partial version ids) - the emulator must not be noisier than S3.
+        """
+        path = self._current_file(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-")
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as f:
+                f.write(value)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, path)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
     def _is_latest(self, key: str, vid: str, is_marker: bool) -> bool:
         cur = self._read_current(key)
         if is_marker:
@@ -302,8 +326,7 @@ class FileSystemBackend(BlobStore):
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, vpath)
-            with open(self._current_file(key), "w", encoding="ascii") as f:
-                f.write(vid)
+            self._write_current(key, vid)
             # current-object view (what list() enumerates)
             path = self._path(key)
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -356,8 +379,7 @@ class FileSystemBackend(BlobStore):
             vid = self._next_version_id()
             os.makedirs(vdir, exist_ok=True)
             open(os.path.join(vdir, f"{vid}.del"), "w").close()
-            with open(self._current_file(key), "w", encoding="ascii") as f:
-                f.write("del")
+            self._write_current(key, "del")
             try:
                 os.unlink(self._path(key))
             except FileNotFoundError:

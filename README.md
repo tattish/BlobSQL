@@ -155,10 +155,13 @@ pending entries into the manifest in batches with one CAS commit.
 * Entries are full (first write or non-delta write) or delta (sparse
   overrides against the effective state: committed tip + pending WAL tail).
 * Delta writers snapshot the effective state at session start (under the
-  container lock) and detect staleness after append: if any pending entry
-  with seq < theirs appeared since the snapshot, or any entry from their
-  snapshot vanished, the writer deletes its entry and raises
-  `WalSnapshotStale`. The caller retries the whole session.
+  container lock) and detect staleness after append: if any entry below
+  their seq appeared or was folded since the snapshot without being part
+  of it, or any entry from their snapshot vanished without being folded
+  (checked against the manifest's applied ring), the writer deletes its
+  entry and raises `WalSnapshotStale`. The caller retries the whole
+  session. The append + check + retract runs as one critical section
+  under the container lock, which the applier holds for its whole run.
 * The applier is an ephemeral, lease-holding job (same pattern as
   compaction). Crash-safe: the manifest CAS makes entries + `wal_seq` +
   applied-ring atomic. Stranded entries (seq <= wal_seq but not in the
@@ -183,11 +186,12 @@ pending entries into the manifest in batches with one CAS commit.
   manifest delete-list are reclaimed by `cleanup`.
 
 The `FileSystemBackend` uses `flock(2)` cross-process locks for conditional
-writes (If-None-Match / If-Match) to match the server-side atomicity of
-S3/Azure/GCS. Note that its concurrency semantics otherwise differ from
-real object stores (the "current version" pointer can tear under concurrent
-readers) — see [docs/fs-backend-concurrency.md](docs/fs-backend-concurrency.md)
-before interpreting `fs://` test failures under concurrency.
+writes (If-None-Match / If-Match) and atomic (temp file + `os.replace`)
+pointer writes to match the server-side atomicity of S3/Azure/GCS. Its
+remaining concurrency differences from real object stores are lower-risk
+(per-instance version-id counters, `list()` pairing) — see
+[docs/fs-backend-concurrency.md](docs/fs-backend-concurrency.md) before
+interpreting `fs://` test failures under concurrency.
 
 ### CLI (Phase 2)
 
@@ -220,21 +224,27 @@ blobsql --store fs:///data/app serve --port 5432 --auth scram --user app --passw
 # databases within it (forked with `blobsql copy`, copy-on-write):
 blobsql serve --instances instances.json --users users.json --auth scram
 # connect with dbname "app" (the instance's main database) or "app/branch1"
+# Phase 2 WAL writes through the wire (no lease, no manifest CAS; a
+# background applier folds entries into the manifest):
+blobsql --store fs:///data/app serve --wal --port 5432
 ```
 
-Design points: writers serialize per database on a store-side lease
-(multi-writer verified through the wire, within and across server
-processes); instance = container, branch = database within it (no
-cross-instance branching); schemas flattened to `public`; SCRAM-SHA-256 auth with ephemeral startup-injected user config
-and per-database CONNECT grants; simple + extended query protocols,
-explicit transactions, COPY IN/OUT (text + binary), and a
+Design points: writers serialize per database on a store-side lease in the
+default Phase-1 mode, or append WAL entries without serializing in
+`--wal` mode (autocommit writes retry snapshot races internally; explicit
+transactions commit optimistically and fail with SQLSTATE 40001 on a
+concurrent-write race, so the client retries the whole transaction) —
+multi-writer verified through the wire in both modes; instance = container,
+branch = database within it (no cross-instance branching); schemas
+flattened to `public`; SCRAM-SHA-256 auth with ephemeral startup-injected
+user config and per-database CONNECT grants; simple + extended query
+protocols, explicit transactions, COPY IN/OUT (text + binary), and a
 pg_catalog/information_schema emulation subset. Verified with psycopg3 and
 DuckDB (ATTACH over trust and SCRAM).
 
 Full design and the supported-functionality list:
 [docs/pgwire-interface.md](docs/pgwire-interface.md).
-Next implementation phases (emulator atomicity fix, WAL-based write
-process through `serve`):
+Backlog for the next implementation phases:
 [docs/implementation-plan.md](docs/implementation-plan.md).
 Building hosted, branchable database instances on blobsql:
 [docs/instances-and-branching.md](docs/instances-and-branching.md).

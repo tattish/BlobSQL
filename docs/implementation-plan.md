@@ -2,57 +2,35 @@
 
 The ordered backlog, written as the plan for the next implementation
 phases. Current state: the PostgreSQL wire interface (pgwire) is shipped
-and documented ([pgwire-interface.md](pgwire-interface.md)), CI is green on
-Python 3.13, and the single-writer server process is accepted as the
-operating mode for now.
+and documented ([pgwire-interface.md](pgwire-interface.md)), including
+WAL-mode writes through the wire (`serve --wal`) with a background
+applier; CI is green on Python 3.13 with the full suite (no deselected
+tests); the fs:// emulator's pointer tearing is fixed and the
+multi-writer WAL quarantine is lifted.
 
-## Phase N1 — fs:// emulator atomicity fix
+## Backlog (unordered, future phases)
 
-**Problem (confirmed root cause):** the `FileSystemBackend` emulator's
-concurrency semantics differ from real object stores — the "current
-version" pointer file is written non-atomically and read unlocked, so
-concurrent readers see torn pointers (spurious `NotFound`, stale reads).
-This is the confirmed root cause of the intermittently failing
-multi-writer WAL tests, which are currently quarantined
-(`multiwriter_flaky`, deselected in CI). Full analysis, evidence, and a
-reproduction snippet: [fs-backend-concurrency.md](fs-backend-concurrency.md).
-
-**Work:**
-
-1. Write the `current` pointer atomically (temp file + `os.replace`) in
-   `FileSystemBackend.put()` and `delete()` — lock-free readers then
-   always see a complete old-or-new pointer, matching S3 semantics.
-2. Optionally make `list()` derive data and version_id from the same
-   version (read the pointer, then the versioned data file); review the
-   per-instance version-id counter (two instances on one root can mint
-   overlapping ids).
-3. Validate: re-run the concurrency stress test (repro snippet in
-   fs-backend-concurrency.md), then run the two quarantined WAL tests
-   ~20 times.
-4. If stable: lift the quarantine — remove the `multiwriter_flaky` marker
-   (pyproject.toml, tests/test_wal.py) and the CI deselection
-   (.github/workflows/tests.yml); update fs-backend-concurrency.md.
-
-## Phase N2 — WAL-based write process through `serve`
-
-**Deferred by decision:** the single-writer server process is accepted
-as-is for now; this phase is the future implementation of non-serialized
-multi-writer concurrency through the wire protocol.
-
-**Work:**
-
-1. Wire WAL-mode appends (`wal=True` — no lease, create-if-absent seq
-   allocation) into the serve write path, plus the applier story
-   (serverless `apply_wal` ticks) so committed-through-the-wire writes are
-   folded in.
-2. Tablespace-aware leasing and lease-wait tuning; expose `lease_wait`
-   and the explicit-transaction lease TTL as serve options.
-3. More extensive multi-writer testing, including a permanent repo test.
-   Note: lease-serialized multi-writer through the wire is already
-   verified (within one server process and across two server processes on
-   the same store, no lost updates, ground truth read from the store) —
-   this phase is about *non-serialized* concurrency. Mind the fs://
-   emulator noise until Phase N1 lands.
+1. **Tablespace-aware leasing through the wire.** Phase-1 serve sessions
+   currently lease all domains; the engine supports restricting a session
+   to the tables it touches (`WriteSession(tables=...)`). Inferring the
+   touched tables from arbitrary client SQL is the open design question.
+2. **Cross-process applier hardening.** The WAL append + staleness check +
+   retract runs as one critical section under the container lock, which
+   `apply_wal` holds for its whole run — so an in-process applier cannot
+   fold an entry in that window. A *cross-process* applier (cron
+   `blobsql apply`, a second server) does not share the lock; the
+   ring-aware staleness check detects its folds, but the narrow
+   append→check window remains. Closing it fully needs an applier-side
+   guard (e.g. validating each entry's `base_version` against the fold
+   position before folding).
+3. **fs:// emulator remaining differences** (lower risk): per-instance
+   version-id counters can collide across two instances on one root;
+   `list()` etag/version_id pairing. See
+   [fs-backend-concurrency.md](fs-backend-concurrency.md).
+4. **Lease-wait tuning as serve options** — done (`--lease-wait`,
+   `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
+5. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
+   dialect-agnostic serve core.
 
 ## Building hosted, branchable database offerings
 
@@ -66,6 +44,33 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
+- **Phase N1 — fs:// emulator atomicity fix.** The `current` pointer is
+  written atomically (temp file + `os.replace`) in `FileSystemBackend
+  .put()`/`delete()`; lock-free readers see a complete old-or-new pointer.
+  The previously quarantined multi-writer WAL tests passed 40 consecutive
+  runs; the `multiwriter_flaky` marker, the CI deselection, and the
+  quarantine comments are removed. Details:
+  [fs-backend-concurrency.md](fs-backend-concurrency.md).
+- **Phase N2 — WAL-based write process through `serve`.** `blobsql serve
+  --wal` switches the wire write paths to WAL-mode appends (delta entries
+  against the effective-state snapshot; no lease, no manifest CAS):
+  autocommit writes and COPY retry snapshot races internally (bounded by
+  `--wal-max-retries`); explicit transactions commit optimistically and
+  fail with SQLSTATE 40001 when a COMMIT races a concurrent writer (the
+  client retries the whole transaction, as in PostgreSQL). A background
+  applier thread (`WalApplier`, `--wal-apply-interval`) folds pending
+  entries into the manifest; readers see pending writes immediately via
+  WAL-tail folding. Also landed with it, as prerequisites found during
+  multi-writer verification: the staleness check is now aware of the
+  manifest's applied ring (an applier folding entries between a writer's
+  append and its check is no longer invisible — previously this caused
+  both missed conflicts and spurious retraction of already-durable writes
+  followed by duplicating retries), and the append + check + retract runs
+  as one critical section under the container lock. Verified by
+  `tests/test_serve_wal.py` (8 tests), including 8 concurrent wire writers
+  with ground truth read from the store, stable over 15 consecutive runs.
+- **WAL staleness-check hardening (engine).** See N2 above; benefits the
+  CLI `--wal` path equally.
 - PostgreSQL wire interface phases 1–3: simple + extended query
   protocols, explicit transactions, COPY IN/OUT (text + binary), catalog
   emulation subset, SQL rewrites, SCRAM-SHA-256 auth, CONNECT grants,
@@ -73,7 +78,10 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
   `instance/branch` → branch database; instance = container, branch =
   database within it, no cross-instance branching).
 - Verified clients: psycopg3 3.3.11 and DuckDB 2.0.1 (ATTACH over trust
-  and SCRAM); multi-writer through the wire verified (lease-serialized,
-  within and across server processes, no lost updates).
-- CI on Python 3.13; documentation: pgwire-interface.md,
-  fs-backend-concurrency.md, instances-and-branching.md, this plan.
+  and SCRAM); multi-writer through the wire verified (lease-serialized
+  Phase 1, within and across server processes, no lost updates;
+  non-serialized WAL mode, within one server process with the background
+  applier, no lost updates).
+- CI on Python 3.13, full suite, no deselected tests; documentation:
+  pgwire-interface.md, fs-backend-concurrency.md,
+  instances-and-branching.md, this plan.

@@ -16,7 +16,11 @@ Reads run on the blobsql read path (no lease, snapshot cache); writes run
 on the serverless write path, so durability is entirely the object store's
 and this process holds no authoritative state. An explicit transaction
 holds one write session (and its lease) for the whole BEGIN..COMMIT span -
-safe in the single-writer topology this frontend targets.
+safe in the single-writer topology this frontend targets. With the backend
+in WAL mode (``serve --wal``), writes append WAL entries instead (no
+lease, no manifest CAS): autocommit writes retry snapshot races
+internally, and an explicit transaction commits optimistically, failing
+with SQLSTATE 40001 when a concurrent writer raced its COMMIT.
 
 Not yet implemented (later phases): binary result formats, RETURNING,
 schema-qualified names.
@@ -39,6 +43,7 @@ import sqlite3
 import struct
 
 from ..engine import LeaseError, WriteConflict
+from ..writer import WalSnapshotStale
 from . import (Backend, ConnectionState, InsufficientPrivilege, Result,
                ServeError, UnknownDatabase, UnsupportedStatement,
                first_keyword, parse_copy_from_stdin, parse_copy_to_stdout)
@@ -100,6 +105,12 @@ def _pg_error(exc: Exception) -> tuple[str, str]:
         return exc.sqlstate, str(exc)
     if isinstance(exc, WriteConflict):
         return "40001", f"serialization failure: {exc}"
+    if isinstance(exc, WalSnapshotStale):
+        # WAL mode: an explicit transaction's COMMIT raced a concurrent
+        # writer. The transaction is rolled back; the client retries the
+        # whole transaction, as with PostgreSQL serializable isolation.
+        return "40001", ("could not serialize access due to concurrent "
+                         "update; retry the whole transaction")
     if isinstance(exc, LeaseError):
         return "55P03", f"lock not available: {exc}"
     if isinstance(exc, sqlite3.IntegrityError):

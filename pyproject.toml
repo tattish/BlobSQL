@@ -22,6 +22,3 @@ where = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = [
-    "multiwriter_flaky: intermittent pre-existing lost-row race in the multi-writer WAL path (outside the supported single-writer topology; root-cause fix in the long-term backlog). Deselected in CI, still runs locally.",
-]

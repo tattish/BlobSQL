@@ -301,7 +301,10 @@ class WriteSession:
         c = self.container
         with c._lock:
             manifest = c._fetch_manifest()
-            pending = c.wal_pending(self.db_name)
+            # pending entries from the SAME manifest read as the tip, so the
+            # snapshot's base (tip + tail) and its wal_seq stay consistent
+            # (the staleness check compares against this wal_seq)
+            pending = c._wal_pending_from(self.db_name, manifest)
             tip = manifest.tip(self.db_name)
             if not pending:
                 if tip is None:
@@ -562,7 +565,7 @@ class WriteSession:
         replays it. A full entry (first write, or non-delta write) always
         carries the complete effective image and is immune to this.
         """
-        from .wal import wal_key, parse_wal_entry, new_writer_id
+        from .wal import new_writer_id
         c = self.container
         writer = self.writer_id or new_writer_id()
         # Snapshot staleness retry loop. The effective-state snapshot was
@@ -584,6 +587,7 @@ class WriteSession:
             # that was not yet deleted, plus a fresh one). The staleness
             # check must compare pairs, not seq numbers.
             snap_pairs = {(w["seq"], w["writer"]) for w in snap_pending}
+            snap_cutoff = manifest.wal_seq
             # verify placement BEFORE uploading (fail fast, no orphan blocks)
             self._check_domains(image, manifest, existing)
             domains = self._routed_upload(blocks, image, manifest)
@@ -592,9 +596,9 @@ class WriteSession:
                 # first write (no effective state yet), or a full (non-delta)
                 # write onto an existing database: the entry carries the
                 # complete image, so it is immune to snapshot staleness
-                seq = c.wal_append(self.db_name, base_version, len(blockids),
-                                   full=True, blocks=blockids, domains=domains,
-                                   writer=writer)
+                seq = self._wal_append_critical(
+                    c, writer, base_version, len(blockids),
+                    full=True, blocks=blockids, domains=domains)
             else:
                 # delta write: sparse overrides against the EFFECTIVE image.
                 # Compare content hashes (md5 prefixes), not random-suffixed
@@ -615,45 +619,10 @@ class WriteSession:
                     else (base_domains[i] if i < len(base_domains)
                           else DEFAULT_DOMAIN)
                     for i in range(len(blockids))]
-                seq = c.wal_append(self.db_name, base_version, len(blockids),
-                                   full=False, overrides=overrides,
-                                   domains=entry_domains, writer=writer)
-                # Staleness check. The applier folds entries in seq order.
-                # Our delta's overrides are computed against the effective
-                # state (tip + pending tail) from our snapshot. For the
-                # applier to replay our entry correctly, the state it has
-                # when it reaches our seq must equal our snapshot's state.
-                # That means:
-                #   (a) every pending entry with seq < ours that existed at
-                #       append time must have been in our snapshot (a new
-                #       entry below our seq would be applied before ours,
-                #       shifting the base), AND
-                #   (b) every (seq, writer) pair in our snapshot must still
-                #       be pending (an entry that vanished - deleted by a
-                #       stale writer or applied by the applier - or was
-                #       replaced by a different writer at the same seq -
-                #       means our snapshot included state that will NOT be
-                #       present when the applier reaches our seq).
-                # Entries are identified by (seq, writer) pairs: two writers
-                # can hold entries at the same seq, and a stale entry may be
-                # deleted and replaced by a different writer at the same seq
-                # between our snapshot and our append.
-                # Violation of either makes our delta's parent wrong.
-                # Delete our entry and raise: the caller retries the whole
-                # session (re-snapshot, re-apply SQL, re-commit).
-                fresh_pending = c.wal_pending(self.db_name)
-                fresh_pairs = {(w["seq"], w["writer"]) for w in fresh_pending}
-                # (a) new entries below our seq that we did not see
-                stale_a = any(s < seq for s, _w in fresh_pairs - snap_pairs)
-                # (b) entries we saw that are no longer pending (or were
-                #     replaced by a different writer at the same seq)
-                stale_b = bool(snap_pairs - fresh_pairs)
-                if stale_a or stale_b:
-                    try:
-                        c.store.delete(wal_key(self.db_name, seq))
-                    except NotFound:
-                        pass
-                    raise WalSnapshotStale()
+                seq = self._wal_append_critical(
+                    c, writer, base_version, len(blockids),
+                    full=False, overrides=overrides, domains=entry_domains,
+                    snap_pairs=snap_pairs, snap_cutoff=snap_cutoff)
             self.wal_seq = seq
             self.committed = True
             # provisional version: the applier assigns the real one in seq order
@@ -663,6 +632,80 @@ class WriteSession:
             return self.committed_version
         raise WriteConflict(
             f"could not commit WAL entry for {self.db_name!r} after 50 attempts")
+
+    def _wal_append_critical(self, c, writer, base_version, nblocks, *,
+                             full, blocks=None, overrides=None, domains=None,
+                             snap_pairs=None, snap_cutoff=0) -> int:
+        """Append our WAL entry and (for delta entries) run the staleness
+        check as ONE critical section under the container lock.
+
+        apply_wal holds the same lock for its whole run, so within this
+        process the applier cannot fold our entry between our append and our
+        check. Without that, an applier that folds our entry in that window
+        makes the retract below a no-op (the entry is gone) and the caller's
+        retry duplicates an already-durable write. Cross-process appliers do
+        not share the lock; the ring-aware check still detects their folds.
+        """
+        from .wal import wal_key
+        with c._lock:
+            seq = c.wal_append(self.db_name, base_version, nblocks, full=full,
+                               blocks=blocks, overrides=overrides,
+                               domains=domains, writer=writer)
+            if full:
+                return seq
+            # Staleness check. The applier folds entries in seq order.
+            # Our delta's overrides are computed against the effective
+            # state (tip + pending tail) from our snapshot. For the
+            # applier to replay our entry correctly, the state it has
+            # when it reaches our seq must equal our snapshot's state.
+            # Entries are identified by (seq, writer) pairs: two writers
+            # can hold entries at the same seq, and a stale entry may be
+            # deleted and replaced by a different writer at the same seq
+            # between our snapshot and our append. The check compares
+            # against BOTH the currently pending entries and the
+            # manifest's applied ring (entries the applier already
+            # folded - folding is seq-ordered, so a folded entry below
+            # our seq is part of the state at our seq). An entry is
+            # accounted for in our base when it was pending at snapshot
+            # time (we folded it into our base image) or already folded
+            # into the tip we read (seq <= the snapshot's wal_seq):
+            #   (a) every entry below our seq that exists now (pending)
+            #       or was folded (ring) must be accounted for - otherwise
+            #       the state at our seq contains a write our base does
+            #       not, and our overrides would clobber it;
+            #   (b) every (seq, writer) pair in our snapshot must still
+            #       be pending OR folded (in the ring) - an entry that
+            #       vanished without being folded was retracted by its
+            #       writer's own stale retry, so our base includes a
+            #       write that will NOT be present at our seq.
+            # Without the ring, an applier that folds our snapshot's
+            # entries (and possibly our own just-appended entry) between
+            # our append and this check looks like mass retraction: we
+            # would retract a write that is already durable and retry
+            # it, duplicating it; and a conflicting entry folded before
+            # our check would be missed entirely.
+            # Violation of either makes our delta's parent wrong.
+            # Delete our entry and raise: the caller retries the whole
+            # session (re-snapshot, re-apply SQL, re-commit).
+            fresh_pending, fresh_manifest = c.wal_pending_with_manifest(
+                self.db_name)
+            fresh_pairs = {(w["seq"], w["writer"]) for w in fresh_pending}
+            ring = fresh_manifest.wal_applied_set()
+            # (a) entries below our seq, pending or folded, that our
+            #     snapshot neither saw pending nor had already folded
+            below = {(s, w) for s, w in (fresh_pairs | ring) if s < seq}
+            stale_a = any(s > snap_cutoff and (s, w) not in snap_pairs
+                          for s, w in below)
+            # (b) snapshot entries that vanished without being folded
+            stale_b = any((s, w) not in ring
+                          for s, w in snap_pairs - fresh_pairs)
+            if stale_a or stale_b:
+                try:
+                    c.store.delete(wal_key(self.db_name, seq))
+                except NotFound:
+                    pass
+                raise WalSnapshotStale()
+            return seq
 
     def _await_wal_visibility(self, seq: int, writer: str,
                               timeout: float = 30.0) -> None:

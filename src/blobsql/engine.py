@@ -484,7 +484,21 @@ class Container:
         """
         # fresh manifest: a cached copy could carry a stale wal_seq and make
         # the caller re-apply (or double-count) entries already folded in
+        return self._wal_pending_from(db_name, self._fetch_manifest())
+
+    def wal_pending_with_manifest(self, db_name: str) -> tuple[list[dict], Manifest]:
+        """wal_pending plus the fresh manifest it was computed from.
+
+        The WAL staleness check (WriteSession._commit_wal) needs the applied
+        ring from the SAME manifest read as the pending list, to distinguish
+        a folded entry (harmless: folding is seq-ordered, so the state at
+        our seq still contains it) from a retracted one (deleted by its
+        writer's own stale retry - it invalidates our delta's base).
+        """
         manifest = self._fetch_manifest()
+        return self._wal_pending_from(db_name, manifest), manifest
+
+    def _wal_pending_from(self, db_name: str, manifest) -> list[dict]:
         cutoff = manifest.wal_seq
         applied = manifest.wal_applied_set()
         pending: list[tuple[int, str, dict]] = []

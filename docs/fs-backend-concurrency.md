@@ -17,18 +17,18 @@ is not automatically an engine bug.
 
 ## Where the emulator differs
 
-### 1. "Current version" metadata tears under concurrency (confirmed)
+### 1. "Current version" metadata tore under concurrency (FIXED)
 
 Real object stores track the current version as server-side atomic
 metadata: a GET always returns one complete, consistent version. The
-emulator stores it as a pointer file, `.versions/<key>/current`, which is:
+emulator stores it as a pointer file, `.versions/<key>/current`, which was:
 
 - **written non-atomically** (truncating `open("w")` + `write`) in `put()`
   and `delete()`, and
 - **read with no lock** in `get()`, `head()`, `_read_current()` and
   `list()`.
 
-A concurrent reader can catch the file mid-write and observe a partial or
+A concurrent reader could catch the file mid-write and observe a partial or
 empty version id, producing:
 
 - spurious `NotFound` on objects that exist and were never deleted,
@@ -39,39 +39,16 @@ empty version id, producing:
 Measured with a stress test (8 s, 4 writer threads + 8 reader threads
 hammering `put()`/`get()`/`head()`/`list()` on one never-deleted key):
 **450 spurious `NotFound` reads and 197 `list()` rows with torn/empty
-version ids.** Minimal reproduction:
+version ids.**
 
-```python
-import threading
-from blobsql.backends import FileSystemBackend, NotFound
-
-store = FileSystemBackend("/tmp/tear")
-store.put("k", b"v0")                      # key exists, never deleted
-stop = threading.Event()
-
-def writer():
-    i = 0
-    while not stop.is_set():
-        i += 1
-        store.put("k", f"v{i}".encode())   # rewrites the pointer file
-
-def reader():
-    while not stop.is_set():
-        try:
-            store.get("k")
-        except NotFound:
-            print("torn read: NotFound on a live key")  # must never happen
-
-ts = [threading.Thread(target=writer)] + \
-     [threading.Thread(target=reader) for _ in range(8)]
-[t.start() for t in ts]
-threading.Event().wait(8)                  # run for 8 seconds
-stop.set()
-[t.join() for t in ts]
-```
-
-On real S3/Azure/GCS this loop cannot produce a `NotFound`: the metadata
-read is atomic server-side.
+**Fix (landed):** `put()` and `delete()` now write the pointer via
+`_write_current()` — temp file + `fsync` + `os.replace` — so lock-free
+readers always see a complete old-or-new pointer, matching S3 semantics.
+The stress test above now produces zero torn reads. This was the confirmed
+root cause of the intermittently failing multi-writer WAL tests; together
+with the WAL staleness-check fixes (see
+[implementation-plan.md](implementation-plan.md)) those tests are stable
+over 40 consecutive runs and the `multiwriter_flaky` quarantine is lifted.
 
 ### 2. Version ids are per-instance counters
 
@@ -90,28 +67,31 @@ but the etag/version_id pairing can still mismatch — see 1.)
 
 ## Consequences
 
-- **Multi-threaded tests on `fs://` can fail intermittently in ways that
-  would not occur on real object stores.** Known case: the multi-writer
-  WAL tests (`test_concurrent_wal_writers_no_lost_updates`,
-  `test_concurrent_wal_writers_reader_sees_all_before_apply`) fail ~30% of
-  runs with rows missing although every writer thread reported success —
-  the WAL read paths (`wal_pending`, reader WAL-tail, `apply_wal`) read
-  through exactly the unlocked pointer reads above. These tests are marked
-  `multiwriter_flaky` and deselected in CI until the emulator is fixed.
+- **The pointer-tear class of failures is fixed** (see 1 above). The
+  remaining differences (2. per-instance version-id counters, 3. unlocked
+  directory-walk listings) are lower-risk: version-id collisions need two
+  `FileSystemBackend` instances on one root, and `list()` tearing now only
+  affects the etag/version_id pairing of individual rows, not object
+  existence.
 - **Do not read a concurrency failure on `fs://` as an engine bug** without
-  first ruling out emulator tearing (run the reproduction above; any
-  `NotFound` on a never-deleted key indicates tearing).
+  first ruling out emulator differences (run a stress reproduction; any
+  `NotFound` on a never-deleted key indicates a backend problem).
 - Single-threaded use is unaffected. Cross-process *writer* coordination is
-  sound (flock); the tearing window is concurrent *readers* vs. writers,
-  within one process or across processes.
+  sound (flock); the original tearing window was concurrent *readers* vs.
+  writers, within one process or across processes.
 
-## Planned fix (backlog)
+## Fix status
 
-1. Write the `current` pointer atomically (temp file + `os.replace`) in
-   `put()` and `delete()` — lock-free readers then always see a complete
-   old-or-new pointer, matching S3 semantics.
-2. Optionally make `list()` derive data and version_id from the same
-   version (read the pointer, then the versioned data file).
-3. Re-run the stress test above and the quarantined WAL tests (~20 runs);
-   if stable, lift the `multiwriter_flaky` quarantine in
-   `.github/workflows/tests.yml`.
+1. **Done:** the `current` pointer is written atomically (temp file +
+   `os.replace`) in `put()` and `delete()` — lock-free readers always see a
+   complete old-or-new pointer, matching S3 semantics.
+2. **Open (optional):** make `list()` derive data and version_id from the
+   same version (read the pointer, then the versioned data file); review
+   the per-instance version-id counter (two instances on one root can mint
+   overlapping ids).
+3. **Done:** the previously quarantined multi-writer WAL tests
+   (`test_concurrent_wal_writers_no_lost_updates`,
+   `test_concurrent_wal_writers_reader_sees_all_before_apply`) passed 40
+   consecutive runs after the pointer fix plus the WAL staleness-check
+   fixes; the `multiwriter_flaky` marker and the CI deselection are
+   removed.

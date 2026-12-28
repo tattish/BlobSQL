@@ -218,6 +218,36 @@ def main(argv=None) -> int:
                    help="directory for materialized read snapshots "
                         "(default: a fresh temp directory; instance mode "
                         "adds a per-instance subdirectory)")
+    s.add_argument("--wal", action="store_true",
+                   help="Phase 2 WAL write mode: writes append WAL entries "
+                        "(no lease, no manifest CAS) instead of committing "
+                        "the manifest directly; a background applier folds "
+                        "them in (see --wal-apply-interval). Readers see "
+                        "pending writes immediately via WAL-tail folding. "
+                        "Do not run Phase 1 and WAL writers against the "
+                        "same database concurrently")
+    s.add_argument("--wal-apply-interval", type=float, default=2.0,
+                   metavar="SECONDS",
+                   help="with --wal: seconds between background applier "
+                        "ticks folding pending WAL entries into the "
+                        "manifest (0 = no background applier; drive ticks "
+                        "with the apply subcommand or another process)")
+    s.add_argument("--wal-self-apply", type=int, default=0, metavar="N",
+                   help="with --wal: after appending, if N or more WAL "
+                        "entries are pending, run one apply tick "
+                        "(opportunistic self-apply; 0 = never)")
+    s.add_argument("--wal-max-retries", type=int, default=10, metavar="N",
+                   help="with --wal: internal retries of an autocommit "
+                        "write that keeps losing the snapshot race against "
+                        "concurrent writers (then the client gets 40001)")
+    s.add_argument("--lease-wait", type=float, default=60.0,
+                   metavar="SECONDS",
+                   help="Phase 1: seconds to wait for a contested write "
+                        "lease before failing with 55P03")
+    s.add_argument("--tx-lease-ttl", type=float, default=3600.0,
+                   metavar="SECONDS",
+                   help="Phase 1: lease TTL held by an explicit transaction "
+                        "for its whole BEGIN..COMMIT span")
 
     args = p.parse_args(argv)
     container, _cfg = _load_config(args)
@@ -362,7 +392,7 @@ def main(argv=None) -> int:
         import time as _time
         from .cache import BlockCache
         from .serve import (Backend, InstanceMapRouter, RootPrefixRouter,
-                            Server)
+                            Server, WalApplier)
         from .serve.pgwire import PGHandler
 
         def _load_json_map(src, key):
@@ -393,6 +423,12 @@ def main(argv=None) -> int:
 
         snapdir = args.snapshots or tempfile.mkdtemp(
             prefix="blobsql-serve-snap-")
+        backend_kwargs = dict(
+            auth=args.auth, users=users,
+            default_password=default_password,
+            wal=args.wal, wal_self_apply=args.wal_self_apply,
+            wal_max_retries=args.wal_max_retries,
+            lease_wait=args.lease_wait, tx_lease_ttl=args.tx_lease_ttl)
         instances_src = args.instances or _cfg.get("instances")
         store_root = args.store_root or _cfg.get("store_root")
         if container is not None and not instances_src and not store_root:
@@ -401,8 +437,7 @@ def main(argv=None) -> int:
                 # readers materialize snapshots through the block cache
                 container.cache = BlockCache(
                     tempfile.mkdtemp(prefix="blobsql-serve-cache-"))
-            backend = Backend(container, snapdir, auth=args.auth, users=users,
-                              default_password=default_password)
+            backend = Backend(container, snapdir, **backend_kwargs)
         else:
             # instance mode: each instance is its own container
             cache_root = (args.cache or _cfg.get("cache")
@@ -420,15 +455,18 @@ def main(argv=None) -> int:
                         name=name)
                 router = InstanceMapRouter(instances,
                                            default_db=args.default_db)
-            backend = Backend(None, snapdir, auth=args.auth, users=users,
-                              default_password=default_password,
-                              router=router)
+            backend = Backend(None, snapdir, router=router, **backend_kwargs)
         handler = {"pgwire": PGHandler}[args.protocol]
         server = Server(backend, handler, args.host, args.port)
         port = server.start()
+        applier = None
+        if args.wal and args.wal_apply_interval > 0:
+            applier = WalApplier(backend, interval=args.wal_apply_interval)
+            applier.start()
         dbs = ", ".join(backend.list_databases()) or "none"
         print(f"blobsql serve: {args.protocol} on {args.host}:{port} "
-              f"(auth={args.auth}, databases: {dbs})", flush=True)
+              f"(auth={args.auth}, wal={'on' if args.wal else 'off'}, "
+              f"databases: {dbs})", flush=True)
         try:
             while True:
                 _time.sleep(3600)
@@ -436,6 +474,8 @@ def main(argv=None) -> int:
             pass
         finally:
             server.stop()
+            if applier is not None:
+                applier.stop()
     return 0
 
 
