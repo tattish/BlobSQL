@@ -127,6 +127,21 @@ database. The export is fully serverless and daemon-less:
     blobsql export-delta-all                                # tick all DBs
     blobsql export-delta-daemon --prefix delta/app.db --interval 60 app.db
 
+**Import** mirrors the export, one table at a time:
+
+    blobsql import-delta imported.db users --prefix delta/app.db
+
+`import-delta` reads a single-table delta directory (the standard Spark
+layout, or an export made with `--tables <one>`), decodes the active
+Parquet part files (UNCOMPRESSED/GZIP/Snappy) and loads the rows in one
+atomic write session — one lease held for the whole load (other writers
+on the database wait; readers see the load at commit). For blobsql
+exporter logs, which accumulate full-snapshot generations append-only,
+the importer loads the newest generation only; for standard Spark logs
+it uses the standard active-set semantics (adds minus removes).
+`--append` appends to an existing table with a matching schema;
+`--source <store-uri>` reads from a different store.
+
 The Parquet writer/reader and the Delta log format are implemented in this
 repository (stdlib only): PLAIN encoding, OPTIONAL columns, GZIP or
 uncompressed, Data Page V1, Thrift compact protocol. SQLite types map to

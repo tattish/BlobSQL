@@ -65,6 +65,26 @@ subset is in [pgwire-interface.md](pgwire-interface.md).
 
 ## Completed (for context)
 
+- **Delta Lake importer, one table at a time (`DeltaImporter` /
+  `blobsql import-delta`)** — mirrors `DeltaExporter`: reads a
+  single-table delta directory (standard Spark layout or a
+  `--tables <one>` export), decodes the active Parquet part files and
+  loads the rows in ONE write session (lease held for the whole load =
+  fencing; readers see the load atomically at commit; mid-load failure
+  aborts with nothing committed). File selection handles both log
+  styles: blobsql exporter logs accumulate full-snapshot generations
+  append-only, so the importer loads the newest generation only;
+  standard Spark logs use the active-set semantics (adds minus
+  removes). Multi-table exporter output is refused with a clear error;
+  `--append` appends to a schema-matching existing table; `--source`
+  reads from a different store. The Parquet reader gained SNAPPY page
+  decoding via our own `snappy.py` (Spark's default codec) and now
+  raises on unknown codecs instead of mis-decoding. Verified by 7 new
+  tests x 4 backends in `tests/test_delta.py` (round-trip, latest-
+  generation semantics, append rules, multi-table refusal, unknown
+  prefix, and a real pyarrow Snappy fixture in a hand-built standard
+  Spark layout), plus a CLI smoke test. Full suite 429 passed,
+  3 skipped. Design context: [bulk-load.md](bulk-load.md).
 - **Typing phase, slice 1: declared-type OIDs + the uuid (blob16) codec.**
   Result-column OIDs now come from the source columns' declared types
   where the statement shape is resolvable (simple single-table SELECTs:

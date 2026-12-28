@@ -5,7 +5,8 @@ from the public format specification (parquet-format thrift IDL):
 
 * physical types INT32, INT64, FLOAT, DOUBLE, BOOLEAN, BYTE_ARRAY
 * PLAIN encoding; OPTIONAL columns with RLE/bit-packed-hybrid def levels
-* UNCOMPRESSED and GZIP codecs (per-page compression)
+* UNCOMPRESSED and GZIP codecs (per-page compression); SNAPPY is
+  decoded via our own snappy.py (Spark's default codec)
 * Data Page V1; format version 1 file metadata in Thrift compact protocol
 
 Spark/Delta type mapping:
@@ -26,7 +27,7 @@ REQUIRED, OPTIONAL, REPEATED = 0, 1, 2
 CT_UTF8 = 0
 CT_INT_32, CT_INT_64 = 17, 18
 ENC_PLAIN, ENC_RLE = 0, 3
-CODEC_UNCOMPRESSED, CODEC_GZIP = 0, 2
+CODEC_UNCOMPRESSED, CODEC_SNAPPY, CODEC_GZIP = 0, 1, 2
 PAGE_DATA = 0
 
 SPARK_TO_PARQUET = {
@@ -451,6 +452,12 @@ def read_parquet(data: bytes) -> tuple[list[ParquetColumn], list[tuple]]:
                 pos += comp_size
                 if codec == CODEC_GZIP:
                     page = zlib.decompress(page)
+                elif codec == CODEC_SNAPPY:
+                    from .snappy import decompress as _snappy_decompress
+                    page = _snappy_decompress(page)
+                elif codec != CODEC_UNCOMPRESSED:
+                    raise ValueError(
+                        f"unsupported parquet compression codec: {codec}")
                 if optional[ci]:
                     dl_len = struct.unpack_from("<I", page, 0)[0]
                     defs = _rle_decode(page[4: 4 + dl_len], 1, header[5][1])

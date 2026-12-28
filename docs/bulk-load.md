@@ -1,9 +1,12 @@
 # Bulk load — design
 
-Status: **design only**, not implemented. Baseline measurements were taken
-on the current code (fs:// backend, pgwire COPY, ~90-byte 4-column rows);
-the fast paths below are proposals with a benchmark plan, not measured
-results yet.
+Status: **partially implemented**. Part 2's Delta path is implemented
+(`DeltaImporter` / `blobsql import-delta`, one table at a time, with
+Snappy decoding via our own `snappy.py`); Part 1 (streaming COPY,
+PRAGMA relaxation, parallel upload) and the Iceberg path remain design.
+Baseline measurements were taken on the pre-import code (fs:// backend,
+pgwire COPY, ~90-byte 4-column rows); the fast paths below are proposals
+with a benchmark plan, not measured results yet.
 
 ## Goals
 
@@ -112,41 +115,27 @@ once — the natural shape for blobsql's ephemeral-writer model.
 - The type-mapping tables (`_DECL_TYPES`, codecs) for target schema
   mapping.
 
-### 2.2 Delta load path
+### 2.2 Delta load path — IMPLEMENTED (v1)
 
-```
-blobsql load-delta --source <store-uri>#<prefix> --target <db>.<table>
-    [--mode lease|wal] [--incremental]
-```
+`DeltaImporter` (`blobsql import-delta <db> <table> --prefix <dir>
+[--source <uri>] [--append]`) implements the path above with one
+design refinement discovered during implementation: blobsql exporter
+logs accumulate **full-snapshot generations append-only** (each tick's
+part file is the whole table at that version, and all generations stay
+active), so the importer loads the **newest log version's adds only**
+for exporter logs, while standard Spark logs use the standard
+active-set semantics (adds minus removes across all versions). Both
+are detected from the log (exporter logs carry `exportVersion` in
+metaData). Multi-table exporter output is refused with a clear error;
+`--tables <one>` exports and standard single-table Spark directories
+are the supported inputs. Verified by 7 tests x 4 backends in
+`tests/test_delta.py`, including a real pyarrow Snappy fixture in a
+hand-built standard Spark layout, and a CLI smoke test
+(create -> write -> export-delta -> import-delta -> query).
 
-1. Resolve the source snapshot from `_delta_log` (reuse
-   `read_delta_table`): active `add` files, schema from `metaData`.
-2. Map Delta schema → SQLite declared types (reverse of `_spark_type`;
-   reuse `_DECL_TYPES` semantics; bool/uuid via the existing codecs).
-3. Open ONE `WriteSession` on the target (lease mode: fence; wal mode:
-   no fence, one entry), stream each Parquet data file: decode → convert
-   rows → chunked insert (reuse Part 1.1's chunked insert).
-4. Single commit at the end (manifest CAS, or one WAL entry).
-5. `--incremental`: record the loaded Delta version as a watermark (see
-   2.4) and load only files added since.
-
-Limits to close or document: `read_parquet` loads a whole file into
-memory (streaming decode per row-group is a follow-up); codecs are
-UNCOMPRESSED/GZIP only — **Spark's default is Snappy**, so a pure-Python
-Snappy decoder (~100 lines, raw block format) or an explicit
-"unsupported codec" error is required before real-world Delta inputs
-work. ZSTD is not in stdlib — document as unsupported.
-
-**Snappy: resolved.** `src/blobsql/snappy.py` implements the raw-block
-decoder (our own, MIT, decode-only, written from the public format
-spec). Validated three ways against the reference implementation
-(cramjam, dev environment only — the repo stays stdlib-only): reference-
-compressed fixtures round-trip, and six hand-crafted vectors (copy-1/2/4,
-overlapping copies, extended-length literals, high offset bits) agree
-with cramjam and the expected outputs. Measured on the dev machine:
-~54–73 MB/s copy-dense, ~73–100 MB/s literal-dense (cramjam: ~500 MB/s)
-— adequate for the bulk-load design where decode overlaps network GETs.
-22 tests in `tests/test_snappy.py`.
+Remaining from the original design: streaming Parquet decode (whole
+file in memory per part file today), watermark/incremental loads, and
+the Iceberg path.
 
 ### 2.3 Iceberg load path
 
@@ -217,12 +206,13 @@ mode is there when loads must not block.
 
 ## Open questions (input needed)
 
-1. **Format order**: Delta first (recommended — readers exist) vs
-   Iceberg first (needs the Avro decoder).
-2. **Snappy**: resolved — own decoder implemented (see 2.2).
-3. **Exposure**: CLI/API job only (recommended — matches the serverless
-   model), or also a wire-level statement later?
+1. **Format order**: Delta done (v1 implemented); Iceberg next (needs
+   the Avro decoder) — confirm priority.
+2. **Snappy**: resolved — own decoder implemented and wired into the
+   Parquet reader (see 2.2).
+3. **Exposure**: resolved for Delta — CLI job (`import-delta`); a
+   wire-level statement remains open if wanted.
 4. **Watermark storage**: meta table in the target db vs manifest
-   extension.
+   extension (for the incremental follow-up).
 5. **Incremental default**: full reload default with opt-in
    incremental (recommended) or the reverse?

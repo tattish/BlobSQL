@@ -8,9 +8,10 @@ import threading
 import pytest
 
 from blobsql.cache import BlockCache
-from blobsql.delta import DeltaExporter, read_delta_table
+from blobsql.delta import DeltaExporter, DeltaImporter, read_delta_table
 from blobsql.engine import Container
 from blobsql.parquet import read_parquet
+from blobsql.reader import Reader
 from blobsql.writer import WriteSession
 from conftest import ALL_BACKENDS, make_store
 
@@ -228,3 +229,164 @@ def test_daemon_ticks_pick_up_new_commits(ctx):
     assert metas == [1, 2, 3]
     # 3 generations x 2 tables appended
     assert len(active) == 6
+
+
+# -- import (DeltaImporter) ------------------------------------------------------
+
+def _read_table(c, db, table, tmp, snaps="rsnaps"):
+    conn = Reader(c, db, str(tmp / snaps)).connect()
+    try:
+        rows = conn.execute(f'SELECT * FROM "{table}" ORDER BY 1').fetchall()
+        decls = [(r[1], r[2]) for r in conn.execute(
+            f'PRAGMA table_info("{table}")')]
+    finally:
+        conn.close()
+    return rows, decls
+
+
+def test_import_roundtrip_one_table(ctx):
+    """Export one table, import it into a fresh database: rows and
+    declared types round-trip (PK constraints are not preserved by the
+    delta format)."""
+    c, store, tmp = ctx
+    _make_db(c)
+    exp = DeltaExporter(c, "delta/app.db", "app.db")
+    r = exp.export(tables=["users"], snapshot_dir=str(tmp / "s"))
+    assert r["exported"] is True
+
+    imp = DeltaImporter(c, "delta/app.db", "imported.db", "users")
+    stats = imp.import_table()
+    assert stats["imported"] is True
+    assert stats["rows"] == 3
+    assert stats["files"] == 1
+    assert stats["log_version"] == 0
+
+    rows, decls = _read_table(c, "imported.db", "users", tmp)
+    assert rows == [(1, "alice", 9.5), (2, "bob", None), (3, "carol", 7.25)]
+    assert decls == [("id", "INTEGER"), ("name", "TEXT"), ("score", "REAL")]
+
+
+def test_import_uses_latest_generation(ctx):
+    """blobsql exporter logs accumulate full-snapshot generations
+    append-only; the importer must load only the NEWEST generation,
+    not the union (which would duplicate rows)."""
+    c, store, tmp = ctx
+    _make_db(c)
+    exp = DeltaExporter(c, "delta/app.db", "app.db")
+    exp.export(tables=["users"], snapshot_dir=str(tmp / "s"))
+    _write(c, "app.db", "INSERT INTO users VALUES (4, 'dave', 1.0);")
+    exp.export(tables=["users"], snapshot_dir=str(tmp / "s"))
+
+    stats = DeltaImporter(c, "delta/app.db", "imported.db", "users") \
+        .import_table()
+    assert stats["files"] == 1  # newest generation only
+    rows, _decls = _read_table(c, "imported.db", "users", tmp)
+    assert [r[1] for r in rows] == ["alice", "bob", "carol", "dave"]
+    assert len(rows) == 4  # not 3 + 4 = 7
+
+
+def test_import_existing_table_requires_append(ctx):
+    c, store, tmp = ctx
+    _make_db(c)
+    DeltaExporter(c, "delta/app.db", "app.db") \
+        .export(tables=["users"], snapshot_dir=str(tmp / "s"))
+    imp = DeltaImporter(c, "delta/app.db", "imported.db", "users")
+    imp.import_table()
+    with pytest.raises(ValueError, match="already exists"):
+        imp.import_table()
+    stats = imp.import_table(append=True)
+    assert stats["rows"] == 3
+    rows, _decls = _read_table(c, "imported.db", "users", tmp)
+    assert len(rows) == 6  # appended a second copy
+
+
+def test_import_append_schema_mismatch(ctx):
+    c, store, tmp = ctx
+    _make_db(c)
+    DeltaExporter(c, "delta/app.db", "app.db") \
+        .export(tables=["users"], snapshot_dir=str(tmp / "s"))
+    _write(c, "imported.db",
+           "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT);")
+    with pytest.raises(ValueError, match="do not match"):
+        DeltaImporter(c, "delta/app.db", "imported.db", "users") \
+            .import_table(append=True)
+
+
+def test_import_refuses_multi_table_export(ctx):
+    c, store, tmp = ctx
+    _make_db(c)
+    DeltaExporter(c, "delta/app.db", "app.db") \
+        .export(snapshot_dir=str(tmp / "s"))  # both tables
+    with pytest.raises(ValueError, match="multi-table"):
+        DeltaImporter(c, "delta/app.db", "imported.db", "users") \
+            .import_table()
+
+
+def test_import_unknown_prefix(ctx):
+    c, store, tmp = ctx
+    with pytest.raises(KeyError, match="no delta log"):
+        DeltaImporter(c, "delta/nope", "imported.db", "users").import_table()
+
+
+# Real Spark-style Snappy parquet (pyarrow, dev-generated fixture):
+# 3 rows x (id long, name string, score double, flag boolean, data binary)
+SPARK_SNAPPY_B64 = "UEFSMRUAFTwVNiwVBhUAFQYVBhwYCAMAAAAAAAAAGAgBAAAAAAAAABYAKAgDAAAAAAAAABgIAQAAAAAAAAAREQAAAB4cAgAAAAYBAQAJAQEOLAAAAAADAAAAAAAAABUAFSwVMCwVBhUAFQYVBhw2AigDYm9iGAVhbGljZRERAAAAFlQCAAAAAwMFAAAAYWxpY2UDAAAAYm9iFQAVLBUwLBUGFQAVBhUGHBgIAAAAAAAAI0AYCAAAAAAAAB1AFgIoCAAAAAAAACNAGAgAAAAAAAAdQBERAAAAFlQCAAAAAwUAAAAAAAAjQAAAAAAAAB1AFQAVDhUSLBUGFQAVBhUGHBgBARgBABYCKAEBGAEAEREAAAAHGAIAAAADAwEVABUgFSQsFQYVABUGFQYcNgIoAgECGAAREQAAABA8AgAAAAMDAgAAAAECAAAAABUEGWw1ABgGc2NoZW1hFQoAFQQlAhgCaWQAFQwlAhgEbmFtZSUATBwAAAAVCiUCGAVzY29yZQAVACUCGARmbGFnABUMJQIYBGRhdGEAFgYZHBlcJgAcFQQZJQYAGRgCaWQVAhYGFroBFrQBJgg8GAgDAAAAAAAAABgIAQAAAAAAAAAWACgIAwAAAAAAAAAYCAEAAAAAAAAAEREAGRwVABUAFQIAPCkGGSYABgAAACYAHBUMGSUGABkYBG5hbWUVAhYGFnIWdia8ATw2AigDYm9iGAVhbGljZRERABkcFQAVABUCADwWEBkGGSYCBAAAACYAHBUKGSUGABkYBXNjb3JlFQIWBhaqARauASayAjwYCAAAAAAAACNAGAgAAAAAAAAdQBYCKAgAAAAAAAAjQBgIAAAAAAAAHUAREQAZHBUAFQAVAgA8KQYZJgIEAAAAJgAcFQAZJQYAGRgEZmxhZxUCFgYWVBZYJuADPBgBARgBABYCKAEBGAEAEREAGRwVABUAFQIAPCkGGSYCBAAAACYAHBUMGSUGABkYBGRhdGEVAhYGFloWXia4BDw2AigCAQIYABERABkcFQAVABUCADwWBBkGGSYCBAAAABaEBRYGJggWjgUAGRwYDEFSUk9XOnNjaGVtYRisAy8vLy8vemdCQUFBUUFBQUFBQUFLQUF3QUJnQUZBQWdBQ2dBQUFBQUJCQUFNQUFBQUNBQUlBQUFBQkFBSUFBQUFCQUFBQUFVQUFBRFFBQUFBa0FBQUFGd0FBQUF3QUFBQUJBQUFBRlQvLy84QUFBRUVFQUFBQUJnQUFBQUVBQUFBQUFBQUFBUUFBQUJrWVhSaEFBQUFBSUQvLy85OC8vLy9BQUFCQmhBQUFBQVlBQUFBQkFBQUFBQUFBQUFFQUFBQVpteGhad0FBQUFDby8vLy9wUC8vL3dBQUFRTVFBQUFBSEFBQUFBUUFBQUFBQUFBQUJRQUFBSE5qYjNKbEFBWUFDQUFHQUFZQUFBQUFBQUlBMVAvLy93QUFBUVVRQUFBQUhBQUFBQVFBQUFBQUFBQUFCQUFBQUc1aGJXVUFBQUFBQkFBRUFBUUFBQUFRQUJRQUNBQUdBQWNBREFBQUFCQUFFQUFBQUFBQUFRSVFBQUFBSEFBQUFBUUFBQUFBQUFBQUFnQUFBR2xrQUFBSUFBd0FDQUFIQUFnQUFBQUFBQUFCUUFBQUFBQUFBQUE9ABggcGFycXVldC1jcHAtYXJyb3cgdmVyc2lvbiAyNy4wLjAZXBwAABwAABwAABwAABwAAADKAwAAUEFSMQ=="
+
+
+def test_import_standard_spark_layout_with_snappy(ctx):
+    """A hand-built STANDARD delta directory (Spark-style metaData, no
+    exportVersion) with a real pyarrow Snappy part file: standard
+    active-set semantics (union of both versions' adds), snappy page
+    decoding, and the SPARK_SQL type mapping."""
+    import base64
+    c, store, tmp = ctx
+    data = base64.b64decode(SPARK_SNAPPY_B64)
+    prefix = "spark/table1"
+    store.put(f"{prefix}/part-0001.parquet", data)
+    store.put(f"{prefix}/part-0002.parquet", data)
+    schema = {
+        "type": "struct",
+        "fields": [
+            {"name": "id", "type": "long", "nullable": True, "metadata": {}},
+            {"name": "name", "type": "string", "nullable": True, "metadata": {}},
+            {"name": "score", "type": "double", "nullable": True, "metadata": {}},
+            {"name": "flag", "type": "boolean", "nullable": True, "metadata": {}},
+            {"name": "data", "type": "binary", "nullable": True, "metadata": {}},
+        ],
+    }
+    meta = {"metaData": {
+        "id": "abc123", "format": {"provider": "parquet", "options": {}},
+        "schemaString": json.dumps(schema), "partitionColumns": [],
+        "configuration": {}, "createdTime": 1700000000000,
+    }}
+    add1 = {"add": {"path": "part-0001.parquet", "partitionValues": {},
+                    "size": len(data), "modificationTime": 1700000000000,
+                    "dataChange": True}}
+    store.put(f"{prefix}/_delta_log/00000000000000000000.json",
+              (json.dumps(meta) + "\n" + json.dumps(add1) + "\n").encode())
+    add2 = {"add": {"path": "part-0002.parquet", "partitionValues": {},
+                    "size": len(data), "modificationTime": 1700000001000,
+                    "dataChange": True}}
+    store.put(f"{prefix}/_delta_log/00000000000000000001.json",
+              (json.dumps(add2) + "\n").encode())
+
+    stats = DeltaImporter(c, prefix, "imported.db", "spark_table") \
+        .import_table()
+    assert stats["rows"] == 6  # 3 rows x 2 active files (standard union)
+    assert stats["files"] == 2
+
+    conn = Reader(c, "imported.db", str(tmp / "rsnaps")).connect()
+    try:
+        rows = conn.execute(
+            "SELECT id, name, score, flag, data FROM spark_table").fetchall()
+        decls = [(r[1], r[2]) for r in conn.execute(
+            'PRAGMA table_info("spark_table")')]
+    finally:
+        conn.close()
+    assert decls == [("id", "BIGINT"), ("name", "TEXT"), ("score", "REAL"),
+                     ("flag", "BOOLEAN"), ("data", "BLOB")]
+    assert sorted(rows) == sorted([
+        (1, "alice", 9.5, 1, b"\x01\x02"),
+        (2, "bob", None, 0, b""),
+        (3, None, 7.25, None, None),
+    ] * 2)

@@ -160,6 +160,17 @@ def main(argv=None) -> int:
                           "(cron/Lambda) can also drive single ticks)")
     edd.add_argument("--snapshots", help="directory for materialized snapshots")
 
+    idp = sub.add_parser("import-delta",
+                         help="one-shot serverless Delta Lake import (one table)")
+    idp.add_argument("dbname")
+    idp.add_argument("table")
+    idp.add_argument("--prefix", required=True,
+                     help="source delta table directory (key prefix)")
+    idp.add_argument("--source", default=None,
+                     help="source store URI (default: the target's own store)")
+    idp.add_argument("--append", action="store_true",
+                     help="append to an existing table with a matching schema")
+
     ap = sub.add_parser("apply",
                         help="Phase 2: serverless applier tick - fold pending "
                              "WAL entries into the manifest (one CAS commit)")
@@ -393,6 +404,13 @@ def main(argv=None) -> int:
             if args.max_ticks and ticks >= args.max_ticks:
                 break
             _time.sleep(args.interval)
+    elif args.cmd == "import-delta":
+        from .delta import DeltaImporter
+        src_store = store_from_uri(args.source) if args.source else None
+        imp = DeltaImporter(container, args.prefix, args.dbname, args.table,
+                            store=src_store)
+        result = imp.import_table(append=args.append)
+        print(json.dumps(result, indent=2))
     elif args.cmd == "apply":
         result = container.apply_wal(args.dbname, max_entries=args.max_entries,
                                      lease_ttl=args.lease_ttl)
