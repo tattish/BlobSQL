@@ -1,10 +1,10 @@
 # User-facing array and json/jsonb types (pgwire) — design
 
-Status: **phases 1-3 implemented** (text + binary arrays end to end,
+Status: **phases 1-4 implemented** (text + binary arrays end to end,
 plus the SQL surface: subscripts, ANY/ALL comparisons, unnest in FROM,
 ARRAY[] literals, @>/<@/&& operators, and 17 registered array
-functions; commits 72f797a, 055c960, and the phase-3 slice). Phases 4-5
-remain design (json/jsonb, polish). Remaining effort: **~3-5 days**.
+functions; commits 72f797a, 055c960, 448d9a7, and the phase-4 json/jsonb
+slice). Phase 5 (polish) remains design. Remaining effort: **~1-2 days**.
 
 Context: this follows the finding that PostgreSQL arrays can be stored
 as JSON text in SQLite (JSON1 verified on our SQLite 3.55:
@@ -222,6 +222,50 @@ them. Scope decisions made during implementation:
   rewrites ignore NULLs where PG propagates them; empty-array
   `< ANY` yields NULL rather than false.
 
+## Phase 4 as implemented (deviations from the plan)
+
+Scalar `json` (OID 114) and `jsonb` (OID 3802) landed in
+`tests/test_pgwire_json.py` (31 tests). Deviations and decisions:
+
+- **Storage**: JSON text as given, validated on the Bind param path
+  (22P02 on invalid JSON). PG's jsonb normalization (key order,
+  whitespace, duplicate keys) is NOT implemented — open question 3
+  resolved to the simplest option. SQL-literal writes bypass
+  validation (lenient read path, uuid-codec precedent).
+- **Binary**: jsonb binary = single version byte `1` + UTF-8 JSON text
+  (PG's jsonb send/recv shape); bad version byte → 22P03. `json`
+  (114) has no binary format in PostgreSQL either, so binary json is
+  refused with 0A000 on both param and encode paths. Only 3802 joins
+  `_BINARY_COPY_OIDS`. Side fix: 3802 was in pgwire's `_STRING_OIDS`,
+  so binary jsonb params previously mis-decoded as plain UTF-8; the
+  codec now takes precedence in the registry lookup.
+- **`->` / `->>` pass through unchanged** — no rewrite rule needed.
+  Verified on our SQLite 3.55 that label shorthand (`doc->'a'`), full
+  paths, chaining, 0-based integer indexes, and NULL-on-missing-key
+  all match PG jsonb semantics exactly. Result OIDs fall back to value
+  inference (text OID) — documented gap.
+- **`#>` / `#>>` deferred**: SQLite has no path-argument operator, so
+  these fail with a SQLite syntax error (honest failure, no silent
+  wrong results).
+- **`@>` dispatches on operand shape**: dict+dict → jsonb containment
+  (`_jsonb_contains`: recursive key-subset for objects,
+  duplicate-insensitive element containment for arrays, scalar
+  equality with bool distinct from int); list+list keeps the phase-3
+  multiset array semantics. `jsonb_contains(a, b)` is registered as
+  the function form. `<@` inherits the dispatch via the existing
+  argument swap.
+- **`arr_json` JSON-object passthrough**: a `{...}` string that fails
+  array-literal parsing but parses as JSON passes through as-is (this
+  is what makes `doc @> '{"a":1}'` work through the existing `@>`
+  rewrite). Array-literal parse keeps precedence, so `{}` remains the
+  empty array (the JSON-empty-object reading of `'{}'` is shadowed —
+  documented ambiguity, same precedence as `arrays._normalize`).
+- **`json[]` / `jsonb[]` arrays deferred** (plan table said phase 4):
+  without element codecs they degrade gracefully — `_json`/`_jsonb`
+  are not in `_TYPENAME_OID`, so declared-type OID mapping returns
+  None and results fall back to value inference. 199/3807 were not
+  added to `_BASE_TYPES`.
+
 ## Behavior change for existing databases
 
 Columns declared with an array suffix (`int[]`, `text ARRAY`) are
@@ -238,7 +282,7 @@ fix, but release notes must call it out.
 | 1 — text arrays | declared-type parsing, JSON storage, text literal codec, param/result encode-decode, OIDs + gates + catalog rows | 2-4 d | `int[]`/`text[]` roundtrip in text format via PGClient; catalog shows array OIDs | **done** (72f797a) |
 | 2 — binary arrays | binary framing codec, binary params/results, binary COPY gate | 2-3 d | binary roundtrip tests; DuckDB-style binary clients work | **done** (this slice) |
 | 3 — SQL surface | quote-aware rewrite pass, subscripts, ANY/ALL, unnest, literals, operators, registered functions | 4-6 d | operator matrix tests green; unsupported shapes error cleanly | **done** (this slice; see "Phase 3 as implemented" below) |
-| 4 — json/jsonb | storage, text + binary (version byte) wire, `->`/`->>`/`@>`, declared types | 2-3 d | jsonb roundtrip + operator tests | design |
+| 4 — json/jsonb | storage, text + binary (version byte) wire, `->`/`->>`/`@>`, declared types | 2-3 d | jsonb roundtrip + operator tests | **done** (this slice; see "Phase 4 as implemented" below) |
 | 5 — polish | COPY text/binary integration tests, catalog breadth (pg_type columns, information_schema), docs update, perf note | 1-2 d | full suite green; docs/pgwire-interface.md updated | design (COPY integration tests landed early with phase 2) |
 
 Total: **11-18 person-days**. Phase 3 is the long tail and the most
@@ -283,8 +327,9 @@ pattern.
    + uuid (table above). Numeric/date/timestamp arrays wait for their
    scalar codecs. OK?
 2. **Array slices** (`arr[1:3]`) — include in phase 3 or defer?
-3. **jsonb normalization** — store as-given (simplest) or canonicalize
-   on write (key order, whitespace) to match PG output more closely?
+3. **jsonb normalization** — RESOLVED (phase 4): store as-given,
+   validated on the Bind param path. PG's normalization (key order,
+   whitespace, duplicate keys) is NOT implemented — documented gap.
 4. **Composite types** — confirm out of scope entirely, or a later
    slice mapping ROW types to JSON objects (the same storage trick)?
 5. **Oracle** — spend effort standing up a dev-only real PostgreSQL in

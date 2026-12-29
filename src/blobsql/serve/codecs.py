@@ -16,13 +16,17 @@ those on the way out.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Callable
 
-from . import InvalidTextRepresentation
+from . import (InvalidBinaryRepresentation, InvalidTextRepresentation,
+               UnsupportedStatement)
 
 OID_UUID = 2950
+OID_JSON = 114
+OID_JSONB = 3802
 
 
 @dataclass(frozen=True)
@@ -98,3 +102,76 @@ UUID_CODEC = Codec(decode_param=_uuid_decode_param,
 # OID -> codec. pgwire consults this registry before its inline scalar
 # handling, on both the parameter and the result path.
 SPECIAL_CODECS: dict[int, Codec] = {OID_UUID: UUID_CODEC}
+
+
+# -- json / jsonb (storage: JSON text as given) --------------------------------
+#
+# Text wire format is the JSON text itself. jsonb binary format is a
+# single version byte (1) followed by the UTF-8 JSON text; json has no
+# binary format in PostgreSQL either, so binary json is refused.
+# Storage is as-given (validated on the way in): PG normalizes jsonb
+# (key order, whitespace, duplicate keys) and we do not - documented
+# gap. SQL-literal writes bypass validation (lenient read path).
+
+
+def parse_json_text(s: str):
+    """Validate JSON text; returns the Python value. Raises
+    InvalidTextRepresentation (22P02) on invalid JSON."""
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        raise InvalidTextRepresentation(
+            f'invalid input syntax for type json: "{s}"') from None
+
+
+def _json_decode_param(raw: bytes, fmt: int, binary_ok: bool) -> str:
+    if fmt == 0:
+        text = raw.decode("utf-8", "replace")
+        parse_json_text(text)
+        return text
+    if not binary_ok:
+        raise UnsupportedStatement("type json has no binary format")
+    if not raw or raw[0] != 1:
+        raise InvalidBinaryRepresentation(
+            "invalid binary representation for type jsonb: "
+            f"version byte {raw[0] if raw else 'missing'} (want 1)")
+    text = raw[1:].decode("utf-8", "replace")
+    parse_json_text(text)
+    return text
+
+
+def _json_decode_param_text(raw: bytes, fmt: int) -> str:
+    return _json_decode_param(raw, fmt, binary_ok=False)
+
+
+def _jsonb_decode_param(raw: bytes, fmt: int) -> str:
+    return _json_decode_param(raw, fmt, binary_ok=True)
+
+
+def _json_encode_text(value) -> bytes:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return bytes(value)
+    if isinstance(value, str):
+        return value.encode("utf-8")
+    return json.dumps(value, ensure_ascii=False,
+                      separators=(",", ":")).encode("utf-8")
+
+
+def _json_encode_binary_refused(value) -> bytes:
+    raise UnsupportedStatement("type json has no binary format")
+
+
+def _jsonb_encode_binary(value) -> bytes:
+    return b"\x01" + _json_encode_text(value)
+
+
+JSON_CODEC = Codec(decode_param=_json_decode_param_text,
+                   encode_text=_json_encode_text,
+                   encode_binary=_json_encode_binary_refused)
+
+JSONB_CODEC = Codec(decode_param=_jsonb_decode_param,
+                    encode_text=_json_encode_text,
+                    encode_binary=_jsonb_encode_binary)
+
+SPECIAL_CODECS[OID_JSON] = JSON_CODEC
+SPECIAL_CODECS[OID_JSONB] = JSONB_CODEC

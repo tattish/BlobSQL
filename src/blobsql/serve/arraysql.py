@@ -496,7 +496,17 @@ def _arr_json_impl(v):
     if not s:
         return None
     if s.startswith("{"):
-        vals = parse_array_literal(s, OID_TEXT)  # elements as strings
+        try:
+            vals = parse_array_literal(s, OID_TEXT)  # elements as strings
+        except InvalidTextRepresentation as exc:
+            # Not an array literal - maybe a JSON object (jsonb column
+            # or jsonb containment literal). Valid JSON passes through
+            # as-is; otherwise re-raise the array-literal error.
+            try:
+                json.loads(s)
+            except json.JSONDecodeError:
+                raise exc
+            return s
 
         def conv(x):
             if isinstance(x, list):
@@ -562,16 +572,32 @@ def _json_eq(a, b) -> bool:
     return False
 
 
+def _jsonb_contains(a, b) -> bool:
+    """jsonb containment (a @> b), PG semantics: object key subset
+    (recursive), array element containment (duplicate-insensitive),
+    scalar equality. JSON null equals JSON null."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        return all(k in a and _jsonb_contains(a[k], b[k]) for k in b)
+    if isinstance(a, list) and isinstance(b, list):
+        return all(any(_jsonb_contains(x, e) for x in a) for e in b)
+    if isinstance(a, (dict, list)) or isinstance(b, (dict, list)):
+        return False
+    return _json_eq(a, b)
+
+
 def _f_arr_json(v):
     return _arr_json_impl(v)
 
 
 def _f_contains(a, b):
-    """a @> b: multiset containment (each b element matches a distinct
-    a element). Returns 1/0 (SQLite has no bool)."""
+    """a @> b: dict+dict dispatches to jsonb containment, list+list is
+    multiset containment (each b element matches a distinct a element).
+    Returns 1/0 (SQLite has no bool)."""
     la, lb = _load(a), _load(b)
     if la is None or lb is None:
         return None
+    if isinstance(la, dict) and isinstance(lb, dict):
+        return 1 if _jsonb_contains(la, lb) else 0
     if not isinstance(la, list) or not isinstance(lb, list):
         return 0
     used = [False] * len(la)
@@ -585,6 +611,16 @@ def _f_contains(a, b):
         if not found:
             return 0
     return 1
+
+
+def _f_jsonb_contains(a, b):
+    """jsonb_contains(a, b) SQL function: jsonb containment, 1/0/NULL."""
+    la, lb = _load(a), _load(b)
+    if la is None or lb is None:
+        return None
+    if not isinstance(la, dict) or not isinstance(lb, dict):
+        return 0
+    return 1 if _jsonb_contains(la, lb) else 0
 
 
 def _f_contained(a, b):
@@ -755,6 +791,7 @@ def register_array_functions(conn) -> None:
     fn = conn.create_function
     fn("arr_json", 1, _f_arr_json, deterministic=True)
     fn("pg_arr_contains", 2, _f_contains, deterministic=True)
+    fn("jsonb_contains", 2, _f_jsonb_contains, deterministic=True)
     fn("pg_arr_contained", 2, _f_contained, deterministic=True)
     fn("pg_arr_overlap", 2, _f_overlap, deterministic=True)
     fn("array_length", 2, _f_array_length, deterministic=True)

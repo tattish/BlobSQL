@@ -478,7 +478,7 @@ def _decl_to_oid(decl: str | None) -> int | None:
 # int8[] 1016, float4[] 1021, float8[] 1022, uuid[] 2951.
 _WIRE_SAFE_OIDS = frozenset({16, 17, 20, 25, 701, 1700, 2950,
                              1000, 1001, 1005, 1007, 1009, 1015, 1016,
-                             1021, 1022, 2951})
+                             1021, 1022, 2951, 114, 3802})
 
 
 def _top_level_keyword_pos(sql: str, keyword: str) -> int:
@@ -1545,6 +1545,7 @@ class Backend:
                    (23, "int4"), (25, "text"), (700, "float4"), (701, "float8"),
                    (1043, "varchar"), (1082, "date"), (1114, "timestamp"),
                    (1184, "timestamptz"), (1700, "numeric"), (2950, "uuid"),
+                   (114, "json"), (3802, "jsonb"),
                    (1000, "_bool"), (1001, "_bytea"), (1005, "_int2"),
                    (1007, "_int4"), (1009, "_text"), (1015, "_varchar"),
                    (1016, "_int8"), (1021, "_float4"), (1022, "_float8"),
@@ -1558,7 +1559,7 @@ class Backend:
         "varchar": "character varying", "date": "date",
         "timestamp": "timestamp without time zone",
         "timestamptz": "timestamp with time zone", "numeric": "numeric",
-        "uuid": "uuid",
+        "uuid": "uuid", "json": "json", "jsonb": "jsonb",
         "_bool": "ARRAY", "_bytea": "ARRAY", "_int2": "ARRAY",
         "_int4": "ARRAY", "_int8": "ARRAY", "_text": "ARRAY",
         "_varchar": "ARRAY", "_float4": "ARRAY", "_float8": "ARRAY",
@@ -1571,7 +1572,9 @@ class Backend:
                    ("INT", "int8"), ("CHAR", "text"), ("CLOB", "text"),
                    ("TEXT", "text"), ("REAL", "float8"), ("FLOA", "float8"),
                    ("DOUB", "float8"), ("BLOB", "bytea"),
-                   ("NUMERIC", "numeric"), ("DECIMAL", "numeric"))
+                   ("NUMERIC", "numeric"), ("DECIMAL", "numeric"),
+                   # JSONB before JSON: "jsonb" contains "json".
+                   ("JSONB", "jsonb"), ("JSON", "json"))
 
     def _prepare_catalog(self, conn: sqlite3.Connection, sql: str,
                          state: ConnectionState) -> None:

@@ -368,11 +368,13 @@ _COPY_BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
 # fmt=1 + the codecs registry). date/timestamp/timestamptz are excluded:
 # their real binary form (int32 days / int64 microseconds) is not what
 # decode_param produces, and silently misdecoding them would corrupt data.
-# jsonb (version byte prefix) and numeric (complex binary form) likewise.
+# numeric (complex binary form) likewise. jsonb joins via its codec
+# (version byte + UTF-8 JSON text); json (OID 114) has no binary format
+# in PostgreSQL either and is refused by its codec.
 # Array OIDs join from serve/arrays.py (binary format implemented there).
 _BINARY_COPY_OIDS = frozenset({
     OID_BOOL, OID_BYTEA, OID_INT2, OID_INT4, OID_INT8, OID_TEXT,
-    OID_FLOAT4, OID_FLOAT8, OID_VARCHAR, OID_UUID,
+    OID_FLOAT4, OID_FLOAT8, OID_VARCHAR, OID_UUID, OID_JSONB,
 }) | frozenset(ARRAY_OID_TO_ELEM)
 
 
