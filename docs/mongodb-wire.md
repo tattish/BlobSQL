@@ -1,9 +1,11 @@
 # MongoDB wire protocol frontend — design
 
-Status: **phases 0-3 done** (BSON codec, OP_MSG + legacy OP_QUERY
-framing, handshake, CRUD, query depth, aggregation pipeline subset;
-pymongo 4.20.3 does real CRUD + operators + aggregation — phase-3 exit
-criteria met). Phase 4 remains design.
+Status: **phases 0-4 done** (BSON codec, OP_MSG + legacy OP_QUERY
+framing, handshake, CRUD, query depth, aggregation pipeline subset,
+indexes + admin commands; pymongo 4.20.3 does real CRUD + operators +
+aggregation + indexing/admin — phase-4 exit criteria met). The
+user-facing supported/not-supported contract lives in
+[mongodb-commands.md](mongodb-commands.md).
 Effort estimate: **4-8 weeks** for a
 useful subset (pymongo does real CRUD + basic aggregation); driver-GUI
 compatibility (mongosh, Compass) is explicitly out of scope — open-ended,
@@ -220,7 +222,7 @@ filters are documented as best-effort. Validate against pymongo in tests.
 | 1 — CRUD | insert/find/update/delete, `_id`, cursors, list commands, flat-doc operators | 5-10 d | pymongo `insert_many`/`find`/`update_one`/`delete_many` roundtrip | **done** (this slice; see "Phase 1 as implemented" below) |
 | 2 — query depth | nested docs, arrays, `$regex`, projections, update operators, upsert | 5-10 d | operator test matrix green vs pymongo | **done** (this slice; see "Phase 2 as implemented" below) |
 | 3 — aggregation | pipeline subset on the ephemeral copy | 5-10 d | `$match/$group/$sort/$unwind` pipelines match pymongo results | **done** (this slice; see "Phase 3 as implemented" below) |
-| 4 — indexes+admin | createIndexes, count/distinct/findAndModify, drop commands | 3-5 d | indexed queries use the SQLite index; admin commands ok | design |
+| 4 — indexes+admin | createIndexes, count/distinct/findAndModify, drop commands | 3-5 d | indexed queries use the SQLite index; admin commands ok | **done** (see "Phase 4 as implemented" below; full command reference in [mongodb-commands.md](mongodb-commands.md)) |
 
 **Gate after phase 0**: PASSED (see the wire-version findings above) —
 current pymongo connects and pings against the advertised range, so
@@ -366,6 +368,54 @@ refused cleanly).
   non-numeric values; $push skips null-valued fields (missing vs null
   indistinguishable after expression evaluation); expression
   operators are not implemented.
+
+## Phase 4 as implemented (deviations and gaps)
+
+Indexes and admin commands landed in `serve/mongowire.py` (+
+`key_from_path` in `serve/mql.py`), tested by
+`tests/test_mongodb_admin.py` (12 tests) plus a dev-only pymongo
+4.20.3 integration run (16 checks, all passing: count_documents /
+estimated_document_count, distinct incl. array flattening,
+create_index/list_indexes/drop_index, unique-index enforcement via
+DuplicateKeyError, find_one_and_update old/new/upsert,
+find_one_and_delete, create_collection/drop_collection,
+drop_database). The full supported/not-supported contract is
+documented in [mongodb-commands.md](mongodb-commands.md).
+
+- **Indexes** are SQLite expression indexes on
+  `json_extract(doc, '<path>')` terms (ASC/DESC honored), created in
+  the same namespace — usable by direct SQLite and pgwire too.
+  `unique: true` maps to `CREATE UNIQUE INDEX` (enforced; multiple
+  NULLs don't collide). The `_id` key is served by the PRIMARY KEY.
+  `listIndexes` synthesizes the `_id_` spec and parses our own
+  generated index SQL back from `sqlite_master`
+  (`_parse_index_sql` + `key_from_path`, the inverse of
+  `_json_path`); indexes created by other means are skipped
+  (documented gap). Same-name re-create is a no-op; same-name /
+  different-spec conflicts are not detected (documented gap).
+  Sparse/TTL/partial/collation/hidden/wildcard options are refused
+  (BadValue).
+- **count** runs as `SELECT COUNT(*)` over a subquery honoring
+  `query`/`skip`/`limit`; missing collection → `n: 0`. (pymongo's
+  `count_documents` actually goes through the phase-3 aggregation
+  path; `estimated_document_count` uses this command.)
+- **distinct** extracts values Python-side (json_extract cannot
+  distinguish extJSON wrapper objects from plain JSON text) with the
+  query filter pushed down as a SQL pre-filter; array fields
+  contribute their elements, like MongoDB.
+- **findAndModify** runs in one write session: SELECT the target
+  (query + sort, LIMIT 1), then update or remove, returning the old
+  document (default) or the new one (`new: true`), with `fields`
+  projection and upsert following the update command's base-doc
+  rules. The design mentioned SQLite RETURNING; fetch-transform was
+  kept for consistency with the update path (same precedent as
+  phase 2/3).
+- **drop** → `DROP TABLE` (missing → NamespaceNotFound 26);
+  **dropDatabase** → `Container.delete_database` (whole chain marked
+  deleted, blocks queued for cleanup), with the handler's cached
+  connection state for that database dropped.
+- New error code: `IndexNotFound` (27) for `dropIndexes` with an
+  unknown name.
 
 ## Risks and mitigations
 

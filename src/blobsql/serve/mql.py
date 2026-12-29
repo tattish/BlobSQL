@@ -176,6 +176,35 @@ def _path_sql(key: str) -> str:
     return "'" + _json_path(key).replace("'", "''") + "'"
 
 
+def key_from_path(path: str) -> str:
+    """SQLite JSON path -> MQL field path, inverse of _json_path:
+    '$.a.b[0].\"c d\"' -> 'a.b.0.c d'. Raises MqlError on shapes
+    _json_path never produces."""
+    if not path.startswith("$"):
+        raise MqlError(f"not a document JSON path: {path!r}")
+    out = []
+    i = 1
+    while i < len(path):
+        if path[i] == ".":
+            if i + 1 < len(path) and path[i + 1] == '"':
+                j = path.index('"', i + 2)
+                out.append(path[i + 2:j])
+                i = j + 1
+            else:
+                j = i + 1
+                while j < len(path) and path[j] not in ".[":
+                    j += 1
+                out.append(path[i + 1:j])
+                i = j
+        elif path[i] == "[":
+            j = path.index("]", i)
+            out.append(path[i + 1:j])
+            i = j + 1
+        else:
+            raise MqlError(f"cannot parse JSON path: {path!r}")
+    return ".".join(out)
+
+
 def _path_parts(key: str) -> list:
     """MQL field path -> [str|int] segments for Python-side walking."""
     return [int(s) if s.isdigit() else s for s in key.split(".")]
