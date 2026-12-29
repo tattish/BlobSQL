@@ -34,17 +34,24 @@ blobsql — see [instances-and-branching.md](instances-and-branching.md).
   the consuming project; this doc lists what is implemented and what is
   deliberately not.
 - **Dialect-agnostic core.** The serve package is split so further
-  frontends (e.g. a MongoDB wire protocol) can be added without touching
-  the execution engine.
+  frontends can be added without touching the execution engine — the
+  MongoDB wire protocol frontend (`mongowire.py` + `mql.py` +
+  `aggregate.py` + `bson.py`) is the proof; see
+  [mongodb-wire.md](mongodb-wire.md).
 
 ## Architecture
 
 ```
 src/blobsql/serve/__init__.py   dialect-agnostic core
 src/blobsql/serve/pgwire.py     PostgreSQL wire protocol v3 handler
+src/blobsql/serve/mongowire.py  MongoDB wire protocol (OP_MSG) handler
+src/blobsql/serve/mql.py        MQL -> SQL translation + extJSON storage codec
+src/blobsql/serve/aggregate.py  aggregation pipeline execution (Python stages)
+src/blobsql/serve/bson.py       BSON codec (ObjectId, datetime, binary, regex)
 src/blobsql/serve/scram.py     SCRAM-SHA-256 server-side auth
 src/blobsql/cli.py              `blobsql serve` subcommand
 tests/test_pgwire.py            stdlib-only protocol client + tests
+tests/test_mongodb*.py          MongoDB wire tests (raw-socket client helper)
 ```
 
 - `Backend` — maps a client-visible database name to a blobsql database

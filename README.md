@@ -1,9 +1,10 @@
 # blobsql
 
-A multiprotocol SQL engine on cloud object storage, based on the Cloud
-Backed SQLite (CBS) format. Two protocols against the same store: the
-SQLite CLI and Python API, and the PostgreSQL wire protocol (`blobsql
-serve`) with hosted instances and copy-on-write database branching.
+A multiprotocol database engine on cloud object storage, based on the
+Cloud Backed SQLite (CBS) format. Three dialects against the same store:
+the SQLite CLI and Python API, the PostgreSQL wire protocol, and the
+MongoDB wire protocol (both served by `blobsql serve`), with hosted
+instances and copy-on-write database branching.
 Storage backends: any S3-compatible endpoint (Hetzner, OVHcloud,
 Scaleway, Exoscale, ...), Azure Blob Storage, Google Cloud Storage, or a
 local directory for development. All backends are stdlib-only Python with
@@ -270,9 +271,11 @@ flattened to `public`; SCRAM-SHA-256 auth with ephemeral startup-injected
 user config and per-database CONNECT grants; simple + extended query
 protocols, explicit transactions, COPY IN/OUT (text + binary), and a
 pg_catalog/information_schema emulation subset; declared-type-driven
-result column OIDs with a special-type codec framework (first codec:
-uuid stored as blob16, with text/binary parameter codecs and catalog
-reporting); per-request write
+result column OIDs with a special-type codec framework (uuid stored as
+blob16, scalar json/jsonb with validated text params and the jsonb binary
+format, and PostgreSQL array types end to end — text and binary wire
+formats, subscripts, ANY/ALL, unnest, ARRAY[] literals, @>/<@/&& and 17
+array functions); per-request write
 consistency via the `synchronous_commit` GUC (`SET`/`SET LOCAL`/`SHOW`/
 `RESET`, PostgreSQL semantics — `--wal-sync` sets the connection default to
 `remote_apply`). Verified with psycopg3 and DuckDB (ATTACH over trust and
@@ -287,6 +290,59 @@ Backlog for the next implementation phases:
 [docs/implementation-plan.md](docs/implementation-plan.md).
 Building hosted, branchable database instances on blobsql:
 [docs/instances-and-branching.md](docs/instances-and-branching.md).
+
+### MongoDB wire interface (mongodb)
+
+`blobsql serve --protocol mongodb` exposes the same databases over the
+MongoDB wire protocol (OP_MSG plus the legacy OP_QUERY initial
+handshake), so standard drivers connect — verified with pymongo 4.20.3.
+Strictly additive like pgwire: the SQLite CLI and Python API are
+unchanged, and every write still goes through the normal serverless
+writer path.
+
+```
+blobsql --store fs:///data/app serve --protocol mongodb --port 27017 --auth trust
+# connect with pymongo:
+#   MongoClient("mongodb://127.0.0.1:27017/?directConnection=true")["app"]
+```
+
+**Shared namespace — one store, three dialects.** The `$db` field of each
+command routes through the same `Backend.resolve` as pgwire; a MongoDB
+collection is the SQLite table `(_id BLOB PRIMARY KEY, doc TEXT)` in that
+database, documents stored as relaxed Extended JSON v2 text. The
+collection is immediately visible to pgwire and direct SQLite as a plain
+table, and read-path queries run through SQLite's JSON1 functions
+(`json_extract`, `json_type`, `json_each`) — including the expression
+indexes on JSON paths that `createIndexes` builds.
+
+Supported surface (all five design phases done): insert/find/update/
+delete with driver-side cursor batching; the common query operators
+(`$gt`/`$gte`/`$lt`/`$lte`/`$ne`/`$in`/`$exists`/`$regex`/`$elemMatch`/
+`$all`/`$size`/`$and`/`$or`/`$nor`, dot notation with array indices);
+update operators (`$set`/`$unset`/`$inc`/`$push`/`$pull`/`$addToSet` with
+`$each`), multi-update and upsert; inclusion/exclusion projections and
+multi-key sort; the `aggregate` command (`$match`/`$project`/`$addFields`/
+`$set`/`$group` with `$sum`/`$avg`/`$min`/`$max`/`$first`/`$last`/`$push`/
+`$addToSet`/`$sort`/`$skip`/`$limit`/`$unwind`/`$count`, stages executed
+in Python over read-path documents with leading `$match` pushed down as a
+SQL pre-filter); `count`, `distinct`, `createIndexes`/`listIndexes`/
+`dropIndexes` (unique indexes enforced), `findAndModify`, `create`/`drop`
+collection, `dropDatabase`, `listDatabases`/`listCollections`.
+
+Deliberate limits: trust auth only for now (SCRAM later); databases must
+exist (created on the SQLite/CLI side — there is no implicit database
+creation); multi-document transactions are out of scope; `$lookup` and
+aggregation expression operators are deferred; unsupported commands and
+operators answer clean errors (`CommandNotFound`/`BadValue`), never wrong
+results. Documents are stored as JSON text and queried via SQLite's JSON
+functions; updates and aggregation stages run fetch-transform in Python
+inside one write session per command.
+
+The full supported/not-supported contract (every command, operator,
+stage, error code, and known gap):
+[docs/mongodb-commands.md](docs/mongodb-commands.md).
+Design and implementation history:
+[docs/mongodb-wire.md](docs/mongodb-wire.md).
 
 ## License
 

@@ -50,8 +50,12 @@ guard evidence, and deep chains no longer hit the recursion limit.
    [fs-backend-concurrency.md](fs-backend-concurrency.md).
 5. **Lease-wait tuning as serve options** — done (`--lease-wait`,
    `--tx-lease-ttl`); further tuning (per-database overrides) if needed.
-6. **Further dialects** (e.g. a MongoDB wire protocol frontend) on the
-   dialect-agnostic serve core.
+6. **Further dialects** on the dialect-agnostic serve core — the
+   MongoDB wire protocol frontend is done (phases 0-4: CRUD, query
+   depth, aggregation subset, indexes + admin commands; see
+   [mongodb-wire.md](mongodb-wire.md) and the user-facing
+   [mongodb-commands.md](mongodb-commands.md)); further dialects
+   remain open.
 
 ## Building hosted, branchable database offerings
 
