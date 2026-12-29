@@ -33,7 +33,10 @@ statement shape is resolvable (simple single-table SELECTs), with value
 inference (first non-NULL value) as the fallback for expressions, joins
 and empty result sets of unresolvable shapes. Special types with real
 wire<->storage conversion (uuid -> blob16) live in codecs.py, one codec
-each, consulted on both the parameter and the result path.
+each, consulted on both the parameter and the result path. Array types
+(JSON storage, text-format literals) live in arrays.py and register
+into the same codec registry from this module; binary array format is
+not yet supported (phase 2).
 """
 
 from __future__ import annotations
@@ -53,8 +56,16 @@ from . import (Backend, BadCopyFormat, ConnectionState,
                UnsupportedStatement, first_keyword, parse_copy_from_stdin,
                parse_copy_to_stdout)
 from .codecs import OID_UUID, SPECIAL_CODECS
+from .arrays import ARRAY_CODECS
 from .scram import MECHANISM as SCRAM_MECHANISM
 from .scram import ScramError, ScramServerSession
+
+# Array codecs (serve/arrays.py) register into the shared codecs.py
+# registry here: arrays.py imports codecs.py, so the update cannot live
+# in codecs.py itself without an import cycle. The dict is shared by
+# reference - every consult site (decode_param, _encode_value,
+# _encode_binary_value) sees the update.
+SPECIAL_CODECS.update(ARRAY_CODECS)
 
 PROTO_V3 = 196608  # 3.0 << 16
 SSL_REQUEST = 80877103

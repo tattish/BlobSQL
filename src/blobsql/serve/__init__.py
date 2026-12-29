@@ -383,13 +383,57 @@ def quote_ident(name: str) -> str:
     return f'"{name}"'
 
 
-def _decl_to_typname(decl: str | None) -> str:
+def _base_decl_to_typname(decl: str | None) -> str:
     """Map a SQLite declared type to a pg typname (affinity-ish rules)."""
     d = (decl or "").upper()
     for key, name in Backend._DECL_TYPES:
         if key in d:
             return name
     return "bytea" if not d else "numeric"
+
+
+# Array declared-type suffixes: "[]", "[N]", "ARRAY", "ARRAY[N]" (any
+# case, optional whitespace), repeatable for multidimensional arrays.
+# SQLite accepts all of these in DDL and PRAGMA table_info preserves
+# them verbatim (verified), so no DDL rewrite is needed - only parsing.
+_ARRAY_SUFFIX_RE = re.compile(r"\s*(?:ARRAY\s*)?\[\s*\d*\s*\]\s*$", re.I)
+_ARRAY_KEYWORD_RE = re.compile(r"\s+ARRAY\s*$", re.I)
+
+
+def _split_array_decl(decl: str | None) -> tuple[str, int] | None:
+    """If decl is an array type, return (base_decl, ndims); else None.
+
+    Must be consulted BEFORE the substring-based _DECL_TYPES matching:
+    "int[]" contains "INT" and would otherwise mis-map to scalar int8.
+    """
+    d = (decl or "").strip()
+    ndims = 0
+    while d:
+        m = _ARRAY_SUFFIX_RE.search(d)
+        if m and m.start() > 0:
+            d = d[:m.start()]
+            ndims += 1
+            continue
+        m = _ARRAY_KEYWORD_RE.search(d)
+        if m and m.start() > 0:
+            d = d[:m.start()]
+            ndims += 1
+            continue
+        break
+    return (d, ndims) if ndims else None
+
+
+def _decl_to_typname(decl: str | None) -> str:
+    """Map a SQLite declared type to a pg typname (affinity-ish rules).
+
+    Array declarations map to the PG convention array typname
+    ("_" + base typname, e.g. "int[]" -> "_int8").
+    """
+    arr = _split_array_decl(decl)
+    if arr is not None:
+        base, _ndims = arr
+        return "_" + _base_decl_to_typname(base)
+    return _base_decl_to_typname(decl)
 
 
 def _decl_to_oid(decl: str | None) -> int | None:
@@ -400,15 +444,23 @@ def _decl_to_oid(decl: str | None) -> int | None:
     d = (decl or "").upper()
     if not d:
         return None
+    arr = _split_array_decl(decl)
+    if arr is not None:
+        base, _ndims = arr
+        oid = Backend._TYPENAME_OID.get("_" + _base_decl_to_typname(base))
+        # Same wire-safe gate as scalars: array OIDs enter the set only
+        # together with their codecs (serve/arrays.py).
+        return oid if oid in _WIRE_SAFE_OIDS else None
     for key, name in Backend._DECL_TYPES:
         if key in d:
             oid = Backend._TYPENAME_OID.get(name)
             # Wire-safe gate: only emit declared OIDs the pgwire frontend
             # can encode correctly (pgwire.py _encode_value +
-            # codecs.py). date/timestamp/timestamptz fall back to value
-            # inference until their own codecs land - emitting e.g. OID
-            # 1114 for a column whose stored format we do not control
-            # would break clients. Keep in sync with the frontend.
+            # codecs.py / arrays.py). date/timestamp/timestamptz fall
+            # back to value inference until their own codecs land -
+            # emitting e.g. OID 1114 for a column whose stored format
+            # we do not control would break clients. Keep in sync with
+            # the frontend.
             if oid in _WIRE_SAFE_OIDS:
                 return oid
             return None
@@ -417,7 +469,12 @@ def _decl_to_oid(decl: str | None) -> int | None:
 
 # OIDs whose wire encoding is well-defined in the pgwire frontend.
 # Used by _decl_to_oid to gate declared-type OIDs (see there).
-_WIRE_SAFE_OIDS = frozenset({16, 17, 20, 25, 701, 1700, 2950})
+# Array OIDs (serve/arrays.py, text format phase 1): bool[] 1000,
+# bytea[] 1001, int2[] 1005, int4[] 1007, text[] 1009, varchar[] 1015,
+# int8[] 1016, float4[] 1021, float8[] 1022, uuid[] 2951.
+_WIRE_SAFE_OIDS = frozenset({16, 17, 20, 25, 701, 1700, 2950,
+                             1000, 1001, 1005, 1007, 1009, 1015, 1016,
+                             1021, 1022, 2951})
 
 
 def _top_level_keyword_pos(sql: str, keyword: str) -> int:
@@ -1465,10 +1522,20 @@ class Backend:
                           "pg_settings", "pg_database", "pg_tables", "pg_enum")
 
     # Base types: (oid, typname) with PostgreSQL's conventional OIDs.
+    # Array types use PG's "_"-prefixed typname convention. The first
+    # ten arrays have wire codecs (serve/arrays.py, text format);
+    # _timestamp/_date/_timestamptz/_numeric arrays are catalog-only
+    # until their element codecs land (results fall back to inference,
+    # binary COPY refuses loudly - same as their scalar types today).
     _BASE_TYPES = ((16, "bool"), (17, "bytea"), (20, "int8"), (21, "int2"),
                    (23, "int4"), (25, "text"), (700, "float4"), (701, "float8"),
                    (1043, "varchar"), (1082, "date"), (1114, "timestamp"),
-                   (1184, "timestamptz"), (1700, "numeric"), (2950, "uuid"))
+                   (1184, "timestamptz"), (1700, "numeric"), (2950, "uuid"),
+                   (1000, "_bool"), (1001, "_bytea"), (1005, "_int2"),
+                   (1007, "_int4"), (1009, "_text"), (1015, "_varchar"),
+                   (1016, "_int8"), (1021, "_float4"), (1022, "_float8"),
+                   (2951, "_uuid"), (1115, "_timestamp"), (1182, "_date"),
+                   (1185, "_timestamptz"), (1231, "_numeric"))
     _TYPENAME_OID = {name: oid for oid, name in _BASE_TYPES}
     _TYPENAME_DATA_TYPE = {
         "bool": "boolean", "bytea": "bytea", "int8": "bigint",
@@ -1478,6 +1545,11 @@ class Backend:
         "timestamp": "timestamp without time zone",
         "timestamptz": "timestamp with time zone", "numeric": "numeric",
         "uuid": "uuid",
+        "_bool": "ARRAY", "_bytea": "ARRAY", "_int2": "ARRAY",
+        "_int4": "ARRAY", "_int8": "ARRAY", "_text": "ARRAY",
+        "_varchar": "ARRAY", "_float4": "ARRAY", "_float8": "ARRAY",
+        "_uuid": "ARRAY", "_timestamp": "ARRAY", "_date": "ARRAY",
+        "_timestamptz": "ARRAY", "_numeric": "ARRAY",
     }
     # SQLite declared-type substring -> pg typname (checked in order).
     _DECL_TYPES = (("UUID", "uuid"), ("TIMESTAMPTZ", "timestamptz"),
