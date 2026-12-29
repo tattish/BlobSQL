@@ -706,11 +706,17 @@ def rewrite_sql(sql: str) -> str:
     Strips the "public" schema qualifier, rewrites :: casts, and quotes
     aliases that collide with SQLite reserved words. Applied to every
     statement before execution; known limitations: rewrites inside string
-    literals are not excluded.
+    literals are not excluded. The array SQL surface (subscripts, ANY/ALL,
+    unnest, ARRAY[] literals, @>/<@/&&) is a separate quote-aware pass
+    appended here (serve/arraysql.py; DDL excluded there).
     """
     sql = _PUBLIC_QUALIFIER_RE.sub("", sql)
     sql = _CAST_RE.sub(r"CAST(\1 AS \2)", sql)
-    return rewrite_alias_keywords(sql)
+    sql = rewrite_alias_keywords(sql)
+    # Lazy import: arraysql imports this module (error classes,
+    # first_keyword), so the import cannot live at module top.
+    from .arraysql import rewrite_array_sql
+    return rewrite_array_sql(sql)
 
 
 @dataclass
@@ -1390,6 +1396,10 @@ class Backend:
         conn.create_function("to_regclass", 1,
                              lambda name: _to_regclass(conn, name))
         conn.create_function("split_part", 3, _split_part)
+        # Array SQL functions (array_length, array_append, pg_arr_contains,
+        # arr_json, ...). Lazy import: arraysql imports this module.
+        from .arraysql import register_array_functions
+        register_array_functions(conn)
 
     # -- COPY FROM STDIN ----------------------------------------------------------
 

@@ -1,10 +1,10 @@
 # User-facing array and json/jsonb types (pgwire) — design
 
-Status: **phases 1-2 implemented** (text and binary arrays end to end:
-DDL, params, results, COPY both directions, catalog; commit 72f797a
-for phase 1, this slice for phase 2). Phases 3-5 remain design.
-Effort estimate for the remainder: **1-2 weeks** (SQL surface is the
-long tail; json/jsonb and polish are bounded).
+Status: **phases 1-3 implemented** (text + binary arrays end to end,
+plus the SQL surface: subscripts, ANY/ALL comparisons, unnest in FROM,
+ARRAY[] literals, @>/<@/&& operators, and 17 registered array
+functions; commits 72f797a, 055c960, and the phase-3 slice). Phases 4-5
+remain design (json/jsonb, polish). Remaining effort: **~3-5 days**.
 
 Context: this follows the finding that PostgreSQL arrays can be stored
 as JSON text in SQLite (JSON1 verified on our SQLite 3.55:
@@ -168,6 +168,60 @@ across types; SQLite compares by storage class — same-type comparisons,
 the common case, are exact); 1-based vs 0-based indexing handled by the
 rewriter; multidimensional rectangularity unchecked.
 
+## Phase 3 as implemented (deviations from the table above)
+
+The rewrite pass lives in `serve/arraysql.py` (quote-aware tokenizer;
+strings and comments are single tokens, so rewrites never touch
+literals). Hooked in at the end of `rewrite_sql` (lazy import - 
+arraysql imports serve for error classes) and applied to every client
+statement; DDL (CREATE/ALTER/DROP) passes through untouched. Functions
+register in `_prepare_conn`, so every read/write/tx connection has
+them. Scope decisions made during implementation:
+
+- **`= ANY(a)`** -> `IN (SELECT value FROM json_each(arr_json(a)))`;
+  other comparisons via min/max subqueries (`x < ANY(a)` ->
+  `x < (SELECT max(value) ...)`, ALL with min/max swapped).
+  **`= ALL(a)` and `!= ANY(a)` are refused (0A000)** - they need
+  left-operand capture, which the token-local rewrite deliberately
+  avoids. `!= ALL(a)` -> `NOT IN (...)` works.
+- **Subscripts**: integer literals only, 1-based -> 0-based JSON path;
+  chained `a[1][2]` supported; qualified `t.a[1]` supported; subscript
+  < 1 emits NULL (out of range with lower bound 1); slices and
+  expression subscripts refused (0A000). An `AS`-preceded word is
+  never treated as a subscript base (CAST protection).
+- **`unnest(a)`** rewrites only in FROM position (after FROM/JOIN or a
+  comma inside the FROM clause, tracked with paren depth); elsewhere
+  refused with a message pointing at the `value` column.
+- **`ARRAY[...]` literals**: literal elements only (numbers, strings,
+  NULL, TRUE/FALSE, leading `-`); emits PG literal text (not JSON), so
+  SELECT display looks right and inserts store the literal form, which
+  `arr_json` normalizes downstream. Nested ARRAY and expression
+  elements refused.
+- **`@>` / `<@` / `&&`**: left operand must be a (possibly qualified)
+  column reference; right operand may be a column, string literal,
+  parenthesized expression, or ARRAY literal. Rewritten to
+  `pg_arr_contains` / `pg_arr_contained` / `pg_arr_overlap` with both
+  sides wrapped in `arr_json`. **`||` is NOT rewritten** - it is
+  SQLite's string concat; use `array_cat`.
+- **`arr_json(x)`** is the lenient normalizer wrapped around every
+  array expression: JSON text passes through, raw PG literals are
+  parsed with heuristic element typing (numbers-if-all-numeric; quoted
+  numerics in text[] literals are mis-typed - documented). This makes
+  JSON operations work regardless of which write path stored the value.
+- **Registered functions** (deterministic): `arr_json`,
+  `pg_arr_contains`/`pg_arr_contained`/`pg_arr_overlap` (multiset
+  semantics, 1/0 results - SQLite has no bool), `array_length`,
+  `array_upper`, `array_lower`, `cardinality`, `array_position`
+  (1-based, 1-D only), `array_to_string` (2/3 args), `string_to_array`
+  (2/3 args; empty substring -> NULL when no null_string given),
+  `array_cat`, `array_append`, `array_prepend`, `array_remove`.
+  Array-returning functions emit PG literal text with text OID
+  (documented wire appearance gap); multidimensional args to
+  cat/append/prepend are refused.
+- **NULL semantics gaps** (documented, not fixed): min/max ANY/ALL
+  rewrites ignore NULLs where PG propagates them; empty-array
+  `< ANY` yields NULL rather than false.
+
 ## Behavior change for existing databases
 
 Columns declared with an array suffix (`int[]`, `text ARRAY`) are
@@ -183,7 +237,7 @@ fix, but release notes must call it out.
 |---|---|---|---|---|
 | 1 — text arrays | declared-type parsing, JSON storage, text literal codec, param/result encode-decode, OIDs + gates + catalog rows | 2-4 d | `int[]`/`text[]` roundtrip in text format via PGClient; catalog shows array OIDs | **done** (72f797a) |
 | 2 — binary arrays | binary framing codec, binary params/results, binary COPY gate | 2-3 d | binary roundtrip tests; DuckDB-style binary clients work | **done** (this slice) |
-| 3 — SQL surface | quote-aware rewrite pass, subscripts, ANY/ALL, unnest, literals, operators, registered functions | 4-6 d | operator matrix tests green; unsupported shapes error cleanly | design |
+| 3 — SQL surface | quote-aware rewrite pass, subscripts, ANY/ALL, unnest, literals, operators, registered functions | 4-6 d | operator matrix tests green; unsupported shapes error cleanly | **done** (this slice; see "Phase 3 as implemented" below) |
 | 4 — json/jsonb | storage, text + binary (version byte) wire, `->`/`->>`/`@>`, declared types | 2-3 d | jsonb roundtrip + operator tests | design |
 | 5 — polish | COPY text/binary integration tests, catalog breadth (pg_type columns, information_schema), docs update, perf note | 1-2 d | full suite green; docs/pgwire-interface.md updated | design (COPY integration tests landed early with phase 2) |
 
