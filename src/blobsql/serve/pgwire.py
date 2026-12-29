@@ -34,9 +34,8 @@ inference (first non-NULL value) as the fallback for expressions, joins
 and empty result sets of unresolvable shapes. Special types with real
 wire<->storage conversion (uuid -> blob16) live in codecs.py, one codec
 each, consulted on both the parameter and the result path. Array types
-(JSON storage, text-format literals) live in arrays.py and register
-into the same codec registry from this module; binary array format is
-not yet supported (phase 2).
+(JSON storage, text and binary formats) live in arrays.py and register
+into the same codec registry from this module.
 """
 
 from __future__ import annotations
@@ -56,7 +55,7 @@ from . import (Backend, BadCopyFormat, ConnectionState,
                UnsupportedStatement, first_keyword, parse_copy_from_stdin,
                parse_copy_to_stdout)
 from .codecs import OID_UUID, SPECIAL_CODECS
-from .arrays import ARRAY_CODECS
+from .arrays import ARRAY_CODECS, ARRAY_OID_TO_ELEM
 from .scram import MECHANISM as SCRAM_MECHANISM
 from .scram import ScramError, ScramServerSession
 
@@ -370,9 +369,11 @@ _COPY_BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
 # their real binary form (int32 days / int64 microseconds) is not what
 # decode_param produces, and silently misdecoding them would corrupt data.
 # jsonb (version byte prefix) and numeric (complex binary form) likewise.
+# Array OIDs join from serve/arrays.py (binary format implemented there).
 _BINARY_COPY_OIDS = frozenset({
     OID_BOOL, OID_BYTEA, OID_INT2, OID_INT4, OID_INT8, OID_TEXT,
-    OID_FLOAT4, OID_FLOAT8, OID_VARCHAR, OID_UUID})
+    OID_FLOAT4, OID_FLOAT8, OID_VARCHAR, OID_UUID,
+}) | frozenset(ARRAY_OID_TO_ELEM)
 
 
 def parse_copy_binary(data: bytes, oids: list[int]) -> list[tuple]:

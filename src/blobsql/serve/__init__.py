@@ -107,6 +107,10 @@ class InvalidTextRepresentation(ServeError):
     sqlstate = "22P02"
 
 
+class InvalidBinaryRepresentation(ServeError):
+    sqlstate = "22P03"
+
+
 class UnknownDatabase(ServeError):
     sqlstate = "3D000"
 

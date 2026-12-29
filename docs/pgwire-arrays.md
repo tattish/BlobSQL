@@ -1,9 +1,10 @@
 # User-facing array and json/jsonb types (pgwire) — design
 
-Status: **design** (not implemented). Effort estimate: **2-3 weeks**
-(11-18 person-days) for text + binary arrays, the SQL surface, and
-json/jsonb. Composite types (`CREATE TYPE ... AS (...)`, ROW) are out of
-scope.
+Status: **phases 1-2 implemented** (text and binary arrays end to end:
+DDL, params, results, COPY both directions, catalog; commit 72f797a
+for phase 1, this slice for phase 2). Phases 3-5 remain design.
+Effort estimate for the remainder: **1-2 weeks** (SQL surface is the
+long tail; json/jsonb and polish are bounded).
 
 Context: this follows the finding that PostgreSQL arrays can be stored
 as JSON text in SQLite (JSON1 verified on our SQLite 3.55:
@@ -178,13 +179,13 @@ fix, but release notes must call it out.
 
 ## Phased plan
 
-| Phase | Scope | Effort | Exit criteria |
-|---|---|---|---|
-| 1 — text arrays | declared-type parsing, JSON storage, text literal codec, param/result encode-decode, OIDs + gates + catalog rows | 2-4 d | `int[]`/`text[]` roundtrip in text format via PGClient; catalog shows array OIDs |
-| 2 — binary arrays | binary framing codec, binary params/results, binary COPY gate | 2-3 d | binary roundtrip tests; DuckDB-style binary clients work |
-| 3 — SQL surface | quote-aware rewrite pass, subscripts, ANY/ALL, unnest, literals, operators, registered functions | 4-6 d | operator matrix tests green; unsupported shapes error cleanly |
-| 4 — json/jsonb | storage, text + binary (version byte) wire, `->`/`->>`/`@>`, declared types | 2-3 d | jsonb roundtrip + operator tests |
-| 5 — polish | COPY text/binary integration tests, catalog breadth (pg_type columns, information_schema), docs update, perf note | 1-2 d | full suite green; docs/pgwire-interface.md updated |
+| Phase | Scope | Effort | Exit criteria | Status |
+|---|---|---|---|---|
+| 1 — text arrays | declared-type parsing, JSON storage, text literal codec, param/result encode-decode, OIDs + gates + catalog rows | 2-4 d | `int[]`/`text[]` roundtrip in text format via PGClient; catalog shows array OIDs | **done** (72f797a) |
+| 2 — binary arrays | binary framing codec, binary params/results, binary COPY gate | 2-3 d | binary roundtrip tests; DuckDB-style binary clients work | **done** (this slice) |
+| 3 — SQL surface | quote-aware rewrite pass, subscripts, ANY/ALL, unnest, literals, operators, registered functions | 4-6 d | operator matrix tests green; unsupported shapes error cleanly | design |
+| 4 — json/jsonb | storage, text + binary (version byte) wire, `->`/`->>`/`@>`, declared types | 2-3 d | jsonb roundtrip + operator tests | design |
+| 5 — polish | COPY text/binary integration tests, catalog breadth (pg_type columns, information_schema), docs update, perf note | 1-2 d | full suite green; docs/pgwire-interface.md updated | design (COPY integration tests landed early with phase 2) |
 
 Total: **11-18 person-days**. Phase 3 is the long tail and the most
 likely to grow; phases 1-2 are bounded codec work in the established

@@ -17,15 +17,19 @@ Lenient read path (uuid-codec precedent): values written as SQL string
 literals store as the raw PostgreSQL literal (``'{1,2}'``), not JSON;
 format_array_literal accepts both JSON text and PG literal text and
 always emits the canonical literal. Binary array format (params,
-results, COPY) is phase 2 and refused with 0A000 here.
+results, COPY) is implemented below: PG framing (ndim, flags, element
+OID, per-dimension length/lower-bound, length-prefixed elements) with
+element codecs operating on the JSON storage forms, so this module
+stays independent of pgwire.py (which imports it - no cycle).
 """
 
 from __future__ import annotations
 
 import json
 import math
+import struct
 
-from . import InvalidTextRepresentation, UnsupportedStatement
+from . import InvalidBinaryRepresentation, InvalidTextRepresentation
 from .codecs import Codec, format_uuid, parse_uuid
 
 # -- element types ------------------------------------------------------
@@ -282,24 +286,210 @@ def array_to_json(text: str, elem_oid: int) -> str:
                       ensure_ascii=False, separators=(",", ":"))
 
 
+# -- binary format -------------------------------------------------------
+#
+# PostgreSQL binary array layout: int32 ndim, int32 flags (bit 0 =
+# has-null), int32 element OID, then per dimension int32 length +
+# int32 lower bound, then the elements in row-major order, each
+# int32 length (-1 = NULL) + element bytes in the element type's
+# binary format. Empty arrays are ndim=0 with no dimensions.
+
+_MAX_DIMS = 6  # PostgreSQL's MAXDIM
+
+
+def _bin_error(msg: str) -> InvalidBinaryRepresentation:
+    return InvalidBinaryRepresentation(f"invalid binary array: {msg}")
+
+
+def _elem_from_binary(raw: bytes, elem_oid: int):
+    """One binary element -> JSON-storable Python value."""
+    try:
+        if elem_oid == OID_BOOL:
+            if len(raw) != 1:
+                raise _bin_error(f"bool element is {len(raw)} bytes, want 1")
+            return raw[0] != 0
+        if elem_oid == OID_INT2:
+            return struct.unpack("!h", raw)[0]
+        if elem_oid == OID_INT4:
+            return struct.unpack("!i", raw)[0]
+        if elem_oid == OID_INT8:
+            return struct.unpack("!q", raw)[0]
+        if elem_oid == OID_FLOAT4:
+            v = struct.unpack("!f", raw)[0]
+        elif elem_oid == OID_FLOAT8:
+            v = struct.unpack("!d", raw)[0]
+        elif elem_oid == OID_UUID:
+            return format_uuid(parse_uuid(raw))
+        elif elem_oid == OID_BYTEA:
+            return "\\x" + raw.hex()
+        else:  # text / varchar
+            return raw.decode("utf-8")
+        if not math.isfinite(v):
+            # JSON cannot represent NaN/Infinity; refuse loudly
+            raise _bin_error("non-finite float element")
+        return v
+    except struct.error:
+        raise _bin_error(
+            f"element has wrong byte length for "
+            f"{_ELEM_TYPENAME[elem_oid]}") from None
+    except UnicodeDecodeError:
+        raise _bin_error("invalid utf-8 in text element") from None
+
+
+def _elem_to_binary(v, elem_oid: int) -> bytes:
+    """One JSON-stored Python value -> binary element bytes."""
+    if elem_oid == OID_BOOL:
+        if not isinstance(v, bool):
+            v = _elem_to_json(str(v), elem_oid)
+        return b"\x01" if v else b"\x00"
+    if elem_oid in (OID_INT2, OID_INT4, OID_INT8):
+        if isinstance(v, float) and not v.is_integer():
+            raise _elem_error(str(v), elem_oid)
+        n = int(v)
+        if elem_oid in _INT_RANGES:
+            lo, hi = _INT_RANGES[elem_oid]
+            if not lo <= n <= hi:
+                raise _elem_error(str(v), elem_oid)
+        fmt = {OID_INT2: "!h", OID_INT4: "!i", OID_INT8: "!q"}[elem_oid]
+        return struct.pack(fmt, n)
+    if elem_oid in (OID_FLOAT4, OID_FLOAT8):
+        f = float(v)
+        if not math.isfinite(f):
+            raise _elem_error(str(v), elem_oid)
+        return struct.pack("!f" if elem_oid == OID_FLOAT4 else "!d", f)
+    if elem_oid == OID_UUID:
+        return parse_uuid(str(v))
+    if elem_oid == OID_BYTEA:
+        s = str(v)
+        if s.startswith("\\x"):
+            try:
+                return bytes.fromhex(s[2:])
+            except ValueError:
+                raise _elem_error(s, elem_oid) from None
+        return s.encode("utf-8")
+    return str(v).encode("utf-8")  # text / varchar
+
+
+def parse_array_binary(data: bytes, elem_oid: int) -> list:
+    """PostgreSQL binary array format -> nested Python lists.
+
+    The payload's element OID must match the column's element type.
+    Lower bounds are accepted and ignored (we always report 1).
+    Raises InvalidBinaryRepresentation (22P03) on bad input.
+    """
+    if len(data) < 12:
+        raise _bin_error("header too short")
+    ndim, _flags, elem = struct.unpack("!III", data[:12])
+    if elem != elem_oid:
+        raise _bin_error(
+            f"element type OID {elem} does not match column element "
+            f"OID {elem_oid}")
+    if ndim > _MAX_DIMS:
+        raise _bin_error(f"{ndim} dimensions (max {_MAX_DIMS})")
+    pos = 12
+    dims: list[int] = []
+    for _ in range(ndim):
+        if pos + 8 > len(data):
+            raise _bin_error("truncated dimension header")
+        length, _lower = struct.unpack("!II", data[pos:pos + 8])
+        pos += 8
+        dims.append(length)
+    total = 1
+    for d in dims:
+        total *= d
+    if not dims:
+        total = 0  # ndim=0: empty array, no elements follow
+    elements: list = []
+    for _ in range(total):
+        if pos + 4 > len(data):
+            raise _bin_error("truncated element header")
+        (ln,) = struct.unpack("!i", data[pos:pos + 4])
+        pos += 4
+        if ln == -1:
+            elements.append(None)
+            continue
+        if ln < -1 or pos + ln > len(data):
+            raise _bin_error("truncated element")
+        elements.append(_elem_from_binary(data[pos:pos + ln], elem_oid))
+        pos += ln
+    if pos != len(data):
+        raise _bin_error("trailing bytes after last element")
+    if not dims:
+        return []
+    it = iter(elements)
+
+    def build(di: int):
+        if di == len(dims):
+            return next(it)
+        return [build(di + 1) for _ in range(dims[di])]
+
+    return build(0)
+
+
+def _dims_of(v) -> list[int]:
+    """Dimension lengths of a nested list; raises on ragged arrays."""
+    if not isinstance(v, list):
+        return []
+    if not v:
+        return [0]
+    sub = _dims_of(v[0])
+    for item in v[1:]:
+        if _dims_of(item) != sub:
+            raise InvalidTextRepresentation(
+                "multidimensional arrays must have array expressions "
+                "with matching dimensions")
+    return [len(v)] + sub
+
+
+def format_array_binary(value, elem_oid: int) -> bytes:
+    """Stored value (JSON text or lenient PG literal) -> binary format."""
+    items = _normalize(value, elem_oid)
+    if items == []:
+        return struct.pack("!III", 0, 0, elem_oid)  # empty: ndim=0
+    dims = _dims_of(items)
+    flat: list = []
+
+    def flatten(v) -> None:
+        if isinstance(v, list):
+            for x in v:
+                flatten(x)
+        else:
+            flat.append(v)
+
+    flatten(items)
+    has_null = any(x is None for x in flat)
+    out = [struct.pack("!III", len(dims), 1 if has_null else 0, elem_oid)]
+    for d in dims:
+        out.append(struct.pack("!II", d, 1))  # lower bound always 1
+    for x in flat:
+        if x is None:
+            out.append(struct.pack("!i", -1))
+        else:
+            b = _elem_to_binary(x, elem_oid)
+            out.append(struct.pack("!i", len(b)) + b)
+    return b"".join(out)
+
+
+def array_to_binary(text: str, elem_oid: int) -> bytes:
+    """PG array literal text -> binary format (via JSON storage form)."""
+    return format_array_binary(array_to_json(text, elem_oid), elem_oid)
+
+
 # -- codec registry ------------------------------------------------------
 
 
 def _make_array_codec(array_oid: int, elem_oid: int) -> Codec:
     def decode_param(raw: bytes, fmt: int):
-        if fmt != 0:
-            raise UnsupportedStatement(
-                f"binary array parameters are not supported yet "
-                f"(type OID {array_oid}); use text format")
-        return array_to_json(raw.decode("utf-8", "replace"), elem_oid)
+        if fmt == 0:
+            return array_to_json(raw.decode("utf-8", "replace"), elem_oid)
+        value = parse_array_binary(raw, elem_oid)
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
     def encode_text(value) -> bytes:
         return format_array_literal(value, elem_oid).encode("utf-8")
 
     def encode_binary(value) -> bytes:
-        raise UnsupportedStatement(
-            f"binary array results are not supported yet "
-            f"(type OID {array_oid})")
+        return format_array_binary(value, elem_oid)
 
     return Codec(decode_param=decode_param, encode_text=encode_text,
                  encode_binary=encode_binary)
