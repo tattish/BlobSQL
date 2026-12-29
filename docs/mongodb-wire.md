@@ -1,8 +1,9 @@
 # MongoDB wire protocol frontend — design
 
-Status: **phase 0 done** (BSON codec, OP_MSG + legacy OP_QUERY
-framing, handshake; pymongo 4.20.3 connects and pings — wire-version
-gate passed, 8..13 advertised). Phases 1-4 remain design. Effort
+Status: **phases 0-1 done** (BSON codec, OP_MSG + legacy OP_QUERY
+framing, handshake, CRUD: insert/find/update/delete, cursors, list
+commands; pymongo 4.20.3 does real CRUD — phase-1 exit criteria met).
+Phases 2-4 remain design. Effort
 estimate: **4-8 weeks** for a
 useful subset (pymongo does real CRUD + basic aggregation); driver-GUI
 compatibility (mongosh, Compass) is explicitly out of scope — open-ended,
@@ -216,7 +217,7 @@ filters are documented as best-effort. Validate against pymongo in tests.
 | Phase | Scope | Effort | Exit criteria | Status |
 |---|---|---|---|---|
 | 0 — spike | BSON codec, OP_MSG framing, `hello`/`buildInfo`/`ping`, trust auth | 3-5 d | pymongo connects, `ping` ok; **wire-version decision gate settled** | **done** (this slice; gate passed, wire 8..13 advertised) |
-| 1 — CRUD | insert/find/update/delete, `_id`, cursors, list commands, flat-doc operators | 5-10 d | pymongo `insert_many`/`find`/`update_one`/`delete_many` roundtrip | design |
+| 1 — CRUD | insert/find/update/delete, `_id`, cursors, list commands, flat-doc operators | 5-10 d | pymongo `insert_many`/`find`/`update_one`/`delete_many` roundtrip | **done** (this slice; see "Phase 1 as implemented" below) |
 | 2 — query depth | nested docs, arrays, `$regex`, projections, update operators, upsert | 5-10 d | operator test matrix green vs pymongo | design |
 | 3 — aggregation | pipeline subset on the ephemeral copy | 5-10 d | `$match/$group/$sort/$unwind` pipelines match pymongo results | design |
 | 4 — indexes+admin | createIndexes, count/distinct/findAndModify, drop commands | 3-5 d | indexed queries use the SQLite index; admin commands ok | design |
@@ -225,6 +226,64 @@ filters are documented as best-effort. Validate against pymongo in tests.
 current pymongo connects and pings against the advertised range, so
 phase-1 effort is justified. Total to "pymongo does real work":
 **4-8 weeks** (20-40 person-days), phase 0 spent.
+
+## Phase 1 as implemented (deviations and gaps)
+
+CRUD landed in `serve/mql.py` (MQL->SQL translator + Extended JSON
+storage codec) and `serve/mongowire.py` (command handlers), tested by
+`tests/test_mongodb_crud.py` (21 tests) plus a dev-only pymongo 4.20.3
+integration run (24 checks, all passing: insert_many/find/update_one/
+replace_one/delete_one/delete_many, sort/skip/limit/projection, dot
+notation, duplicate-key error mapping, datetime/binary/ObjectId
+round-trips, list commands, driver-side getMore batching).
+
+- **Storage**: documents are stored as *relaxed* Extended JSON v2
+  text (ObjectId -> `{"$oid": hex}`, datetime -> `{"$date": ISO-ms}`
+  ms-precision, binary -> `{"$binary": ...}`, regex ->
+  `{"$regularExpression": ...}`; numbers/strings/bools/null stay
+  native JSON so `json_extract` comparisons work directly). The `_id`
+  column stores ObjectIds as 12 raw bytes, other _id types as their
+  Extended JSON text (same encoding on the query side, so equality
+  lookups match).
+- **Databases must exist** (created on the SQLite/CLI side per the
+  shared-namespace decision); an unknown `$db` answers
+  NamespaceNotFound (26). There is no implicit database creation yet.
+- **Collections are created implicitly on first insert**
+  (`CREATE TABLE IF NOT EXISTS` in the same write session), like
+  MongoDB. find/update/delete on a missing collection return empty
+  results / zero counts, not errors.
+- **Filter operators implemented**: equality (incl. `{f: null}`
+  matching null *and* missing), `$gt/$gte/$lt/$lte/$ne` ($ne also
+  matches missing), `$in`, `$exists`, `$and`/`$or`/`$nor`, dot
+  notation (`a.b`, `a.0` -> `$.a[0]`), `_id` column comparisons, and
+  wrapper sub-path comparison for ObjectId/datetime/binary values.
+  Everything else (regex, $elemMatch, subdocument/array equality...)
+  raises a clean BadValue (2) - phase 2.
+- **update**: `$set`/`$unset` via `json_set`/`json_remove` chains and
+  replacement style (existing `_id` re-injected via SQL) are
+  implemented; `multi` and `upsert` are refused with BadValue
+  (phase 2). Gaps: `n == nModified` (SQLite rowcount cannot
+  distinguish matched from modified), and a replacement document
+  carrying a different `_id` silently keeps the old one instead of
+  erroring.
+- **insert batches are atomic** (one write session, all-or-nothing)
+  where MongoDB ordered inserts keep the earlier successes on error.
+- **Projection** is top-level inclusion/exclusion only (dotted paths
+  phase 2); mixing inclusion and exclusion (except `_id: 0`) is
+  refused.
+- **Cursors** are per-connection with no server-side timeouts;
+  `getMore` on a dead cursor answers CursorNotFound (43).
+- **collation** is refused (BadValue) rather than silently ignored;
+  other unknown top-level fields (lsid, readConcern, writeConcern...)
+  are ignored per the sessions-tolerance policy.
+- **Error handling**: unexpected exceptions (e.g. sqlite
+  OperationalError) map to InternalError (1) - the connection is
+  never dropped on a command error.
+- **Known semantic gaps** (documented, not fixed): bool compares
+  equal to int (SQLite JSON extracts true/false as 1/0); cross-BSON-
+  type comparison ordering (type bracketing) is best-effort; a stored
+  single-key `{"$oid": ...}`-shaped user document reads back as an
+  ObjectId (the same ambiguity real drivers have with Extended JSON).
 
 ## Risks and mitigations
 
@@ -243,7 +302,9 @@ phase-1 effort is justified. Total to "pymongo does real work":
    mitigation is phase-4 indexes on JSON paths. Bulk loads map to the
    same write-session batching as COPY (see docs/bulk-load.md); block
    size finding applies unchanged.
-6. **Namespace sharing with pgwire** — see Open questions.
+6. **Namespace sharing with pgwire** — RESOLVED (shared namespace,
+   one store three dialects); a MongoDB collection is visible to
+   pgwire/SQLite as the table `(_id, doc)`.
 
 ## Reuse inventory (what lowers the cost)
 

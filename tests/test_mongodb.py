@@ -297,11 +297,11 @@ def test_unknown_command_clean_error(mongo_served):
     _c, port = mongo_served
     client = MongoClient(port)
     try:
-        doc = client.command({"insert": "c", "$db": "db"})
+        doc = client.command({"frobnicate": 1, "$db": "testdb"})
         assert doc["ok"] == 0.0
         assert doc["code"] == ERR_COMMAND_NOT_FOUND
         assert doc["codeName"] == "CommandNotFound"
-        assert "insert" in doc["errmsg"]
+        assert "frobnicate" in doc["errmsg"]
     finally:
         client.close()
 
@@ -321,13 +321,13 @@ def test_non_trust_backend_refused(mongo_password_served):
 # -- wire: framing --------------------------------------------------------------------
 
 def test_kind1_document_sequence_parsed(mongo_served):
-    """A kind-1 section parses cleanly; the (unimplemented) command
-    still answers CommandNotFound rather than a framing error."""
+    """A kind-1 section parses cleanly; an unknown command still answers
+    CommandNotFound rather than a framing error."""
     _c, port = mongo_served
     client = MongoClient(port)
     try:
         doc = client.command(
-            {"insert": "c", "$db": "db"},
+            {"frobnicate": 1, "$db": "testdb"},
             sequences={"documents": [{"_id": 1}, {"_id": 2}]})
         assert doc["code"] == ERR_COMMAND_NOT_FOUND
     finally:
@@ -388,3 +388,4 @@ def test_op_query_non_handshake_gets_command_not_found(mongo_served):
         assert doc["code"] == ERR_COMMAND_NOT_FOUND
     finally:
         client.close()
+
