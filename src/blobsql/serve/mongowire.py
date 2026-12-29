@@ -1,4 +1,4 @@
-"""MongoDB wire protocol frontend (phases 0-2: handshake, CRUD, query depth).
+"""MongoDB wire protocol frontend (phases 0-3: handshake, CRUD, query depth, aggregation).
 
 Speaks OP_MSG (2013) plus the legacy OP_QUERY (2004) initial handshake
 that current drivers still use for the first `hello`/`isMaster` on
@@ -8,8 +8,11 @@ killCursors, listDatabases, listCollections. Phase 2: $regex,
 $elemMatch/$all/$size, subdocument/array equality, dotted projections,
 update operators ($inc/$push/$pull/$addToSet with $each), multi-update,
 upsert, and the create command (collection creation -> SQLite CREATE
-TABLE in the same namespace). Everything else answers
-CommandNotFound (59) cleanly. Trust auth only for now (decision:
+TABLE in the same namespace). Phase 3: the aggregate command
+(pipeline stages run in Python over read-path documents, serve/
+aggregate.py; leading $match stages pushed down as a SQL pre-filter).
+Everything else answers CommandNotFound (59) cleanly. Trust auth only
+for now (decision:
 functionality first); non-trust backends are refused with
 Unauthorized (13).
 
@@ -47,6 +50,7 @@ from .bson import (BsonError, ObjectId, decode_document, encode_document)
 from .mql import (MqlError, apply_projection, apply_update, dumps_document,
                   id_column_value, loads_document, translate_filter,
                   translate_sort, upsert_base)
+from .aggregate import run_pipeline, validate_pipeline
 
 # -- op codes ------------------------------------------------------------------------
 
@@ -338,6 +342,8 @@ class MongoHandler:
             return self._cmd_listcollections(doc)
         if cmd == "create":
             return self._cmd_create(doc)
+        if cmd == "aggregate":
+            return self._cmd_aggregate(doc)
         raise MongoError(ERR_COMMAND_NOT_FOUND, f"no such command: {cmd}")
 
     # -- engine access (read path / write path, same batching as COPY) ----------
@@ -405,10 +411,12 @@ class MongoHandler:
     def _close_cursor(self, cid: int) -> None:
         entry = self.cursors.pop(cid, None)
         if entry is not None:
-            try:
-                entry["conn"].close()
-            except sqlite3.Error:
-                pass
+            conn = entry.get("conn")
+            if conn is not None:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
 
     # -- phase 1 commands --------------------------------------------------------------
 
@@ -505,6 +513,15 @@ class MongoHandler:
         if not isinstance(batch, int) or batch <= 0:
             raise MongoError(ERR_BAD_VALUE,
                              "batchSize must be a positive int")
+        if "docs" in entry:
+            # aggregation cursor: pre-computed result list
+            nxt = entry["docs"][entry["pos"]:entry["pos"] + batch]
+            entry["pos"] += len(nxt)
+            if entry["pos"] >= len(entry["docs"]):
+                self._close_cursor(cid)
+                cid = 0
+            return {"cursor": {"id": cid, "ns": entry["ns"],
+                               "nextBatch": nxt}, "ok": 1.0}
         try:
             rows = entry["cur"].fetchmany(batch)
         except Exception:
@@ -611,6 +628,68 @@ class MongoHandler:
         if result["upserted"]:
             response["upserted"] = result["upserted"]
         return response
+
+    def _cmd_aggregate(self, doc: dict) -> dict:
+        """aggregate command: pipeline stages run in Python over docs
+        fetched through the read path (serve/aggregate.py); leading
+        $match stages are additionally pushed down as a SQL WHERE
+        pre-filter. Results batch out through the cursor mechanism."""
+        db = doc.get("$db", "admin")
+        coll = doc.get("aggregate")
+        if not isinstance(coll, str) or not coll:
+            raise MongoError(ERR_BAD_VALUE,
+                             "aggregate requires a collection name")
+        pipeline = doc.get("pipeline") or []
+        try:
+            validate_pipeline(pipeline)
+        except MqlError as e:
+            raise MongoError(ERR_BAD_VALUE, str(e))
+        batch = doc.get("batchSize") or 101
+        if not isinstance(batch, int) or isinstance(batch, bool) \
+                or batch <= 0:
+            raise MongoError(ERR_BAD_VALUE,
+                             "batchSize must be a positive int")
+        state = self._state_for(db)
+        ns = f"{db}.{coll}"
+        # Leading $match stages: SQL pre-filter (the stages still run in
+        # Python for exact semantics; the SQL side only narrows the fetch).
+        leading = []
+        for stage in pipeline:
+            if isinstance(stage, dict) and set(stage) == {"$match"} \
+                    and isinstance(stage["$match"], dict):
+                leading.append(stage["$match"])
+            else:
+                break
+        if self._collection_exists(state, coll):
+            if leading:
+                flt = leading[0] if len(leading) == 1 \
+                    else {"$and": leading}
+                where, params = translate_filter(flt)
+            else:
+                where, params = "1=1", []
+            conn = self._read_conn(state)
+            try:
+                rows = conn.execute(
+                    f"SELECT doc FROM {_quote_coll(coll)} WHERE {where}",
+                    params).fetchall()
+            finally:
+                conn.close()
+            docs = [loads_document(r[0]) for r in rows]
+        else:
+            docs = []
+        try:
+            result = run_pipeline(docs, pipeline)
+        except MqlError as e:
+            raise MongoError(ERR_BAD_VALUE, str(e))
+        first = result[:batch]
+        if len(result) <= batch:
+            cid = 0
+        else:
+            cid = self._new_cursor_id()
+            self.cursors[cid] = {"docs": result, "pos": len(first),
+                                 "ns": ns, "batch": batch}
+        return {"cursor": {"id": cid, "ns": ns, "firstBatch": first},
+                "ok": 1.0}
 
     def _cmd_create(self, doc: dict) -> dict:
         """create command -> SQLite CREATE TABLE in the same namespace

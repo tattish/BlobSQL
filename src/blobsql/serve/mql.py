@@ -665,3 +665,154 @@ def upsert_base(q: dict) -> dict:
             continue
         _set_path(base, _path_parts(k), copy.deepcopy(v), create=True)
     return base
+
+
+# -- Python-side filter matching (aggregation $match, post-transform stages) ----------
+#
+# Mirrors translate_filter semantics for documents already decoded in
+# Python. Wrapper-typed values (ObjectId/datetime/binary) compare
+# natively here - no Extended JSON sub-paths needed. The bool==int and
+# cross-type comparison gaps are the same as the SQL path (documented).
+
+def _safe_eq(a, b) -> bool:
+    try:
+        return bool(a == b)
+    except Exception:
+        return False
+
+
+def _safe_cmp(a, b, op: str) -> bool:
+    try:
+        if op == "$gt":
+            return bool(a > b)
+        if op == "$gte":
+            return bool(a >= b)
+        if op == "$lt":
+            return bool(a < b)
+        if op == "$lte":
+            return bool(a <= b)
+        return False
+    except TypeError:
+        return False
+
+
+def _match_value(cur, missing: bool, value) -> bool:
+    """Match one field value (or missing) against a plain MQL value."""
+    if isinstance(value, Regex):
+        if missing or not isinstance(cur, str):
+            return False
+        try:
+            return bool(re.search(_regex_param(value, value.options), cur))
+        except re.error:
+            return False
+    if isinstance(value, dict):
+        # exact subdocument equality (deep, unlike the SQL text compare)
+        return (not missing) and isinstance(cur, dict) and _safe_eq(cur, value)
+    if isinstance(value, list):
+        return (not missing) and _safe_eq(cur, value)
+    if value is None:
+        return missing or cur is None
+    if missing:
+        return False
+    return _safe_eq(cur, value)
+
+
+def _match_operators(cur, missing: bool, ops: dict, doc) -> bool:
+    for op, arg in ops.items():
+        if op in ("$gt", "$gte", "$lt", "$lte"):
+            if missing or cur is None or isinstance(cur, (dict, list)):
+                return False
+            if not _safe_cmp(cur, arg, op):
+                return False
+        elif op == "$ne":
+            if not missing and _match_value(cur, False, arg):
+                return False
+        elif op == "$in":
+            if not isinstance(arg, list):
+                raise MqlError("$in requires an array")
+            if not any(_match_value(cur, missing, v) for v in arg):
+                return False
+        elif op == "$exists":
+            if bool(arg) == missing:
+                return False
+        elif op == "$regex":
+            options = ops.get("$options", "")
+            if missing or not isinstance(cur, str):
+                return False
+            try:
+                if not re.search(_regex_param(arg, options), cur):
+                    return False
+            except re.error:
+                return False
+        elif op == "$options":
+            if "$regex" not in ops:
+                raise MqlError("$options requires $regex")
+            continue
+        elif op == "$elemMatch":
+            if not isinstance(arg, dict) or not arg:
+                raise MqlError("$elemMatch requires a non-empty document")
+            if missing or not isinstance(cur, list):
+                return False
+            if all(k.startswith("$") for k in arg):
+                if not any(_match_operators(e, False, arg, doc)
+                           for e in cur):
+                    return False
+            else:
+                if not any(isinstance(e, dict) and matches_filter(e, arg)
+                           for e in cur):
+                    return False
+        elif op == "$all":
+            if not isinstance(arg, list):
+                raise MqlError("$all requires an array")
+            if missing or not isinstance(cur, list):
+                return False
+            for v in arg:
+                if isinstance(v, (dict, list)):
+                    raise MqlError("$all with document/array elements is "
+                                   "not implemented yet")
+                if not any(_safe_eq(e, v) for e in cur):
+                    return False
+        elif op == "$size":
+            if not isinstance(arg, int) or isinstance(arg, bool):
+                raise MqlError("$size requires an integer")
+            if missing or not isinstance(cur, list) or len(cur) != arg:
+                return False
+        else:
+            raise MqlError(f"operator {op} is not implemented yet")
+    return True
+
+
+def _match_field(doc, key: str, value) -> bool:
+    cur = _get_path(doc, _path_parts(key))
+    missing = cur is _MISSING
+    if isinstance(value, dict) and value and all(
+            k.startswith("$") for k in value):
+        return _match_operators(cur, missing, value, doc)
+    return _match_value(cur, missing, value)
+
+
+def matches_filter(doc, flt) -> bool:
+    """Python-side MQL filter match on a decoded document. Same
+    semantics as translate_filter (null matches null+missing, $ne
+    matches missing, non-array fields never match $elemMatch/$all/
+    $size). Raises MqlError on unsupported shapes."""
+    if not flt:
+        return True
+    if not isinstance(flt, dict):
+        raise MqlError("filter must be a document")
+    for key, value in flt.items():
+        if key in ("$and", "$or", "$nor"):
+            if not isinstance(value, list) or not value:
+                raise MqlError(f"{key} requires a non-empty array")
+            subs = [matches_filter(doc, s) for s in value]
+            if key == "$and" and not all(subs):
+                return False
+            if key == "$or" and not any(subs):
+                return False
+            if key == "$nor" and any(subs):
+                return False
+        elif key.startswith("$"):
+            raise MqlError(f"unsupported top-level operator {key}")
+        elif not _match_field(doc, key, value):
+            return False
+    return True

@@ -1,10 +1,9 @@
 # MongoDB wire protocol frontend — design
 
-Status: **phases 0-2 done** (BSON codec, OP_MSG + legacy OP_QUERY
-framing, handshake, CRUD, query depth: $regex, $elemMatch/$all/$size,
-subdocument/array equality, dotted projections, update operators,
-multi-update, upsert, create command; pymongo 4.20.3 does real CRUD +
-phase-2 operators — exit criteria met). Phases 3-4 remain design.
+Status: **phases 0-3 done** (BSON codec, OP_MSG + legacy OP_QUERY
+framing, handshake, CRUD, query depth, aggregation pipeline subset;
+pymongo 4.20.3 does real CRUD + operators + aggregation — phase-3 exit
+criteria met). Phase 4 remains design.
 Effort estimate: **4-8 weeks** for a
 useful subset (pymongo does real CRUD + basic aggregation); driver-GUI
 compatibility (mongosh, Compass) is explicitly out of scope — open-ended,
@@ -220,7 +219,7 @@ filters are documented as best-effort. Validate against pymongo in tests.
 | 0 — spike | BSON codec, OP_MSG framing, `hello`/`buildInfo`/`ping`, trust auth | 3-5 d | pymongo connects, `ping` ok; **wire-version decision gate settled** | **done** (this slice; gate passed, wire 8..13 advertised) |
 | 1 — CRUD | insert/find/update/delete, `_id`, cursors, list commands, flat-doc operators | 5-10 d | pymongo `insert_many`/`find`/`update_one`/`delete_many` roundtrip | **done** (this slice; see "Phase 1 as implemented" below) |
 | 2 — query depth | nested docs, arrays, `$regex`, projections, update operators, upsert | 5-10 d | operator test matrix green vs pymongo | **done** (this slice; see "Phase 2 as implemented" below) |
-| 3 — aggregation | pipeline subset on the ephemeral copy | 5-10 d | `$match/$group/$sort/$unwind` pipelines match pymongo results | design |
+| 3 — aggregation | pipeline subset on the ephemeral copy | 5-10 d | `$match/$group/$sort/$unwind` pipelines match pymongo results | **done** (this slice; see "Phase 3 as implemented" below) |
 | 4 — indexes+admin | createIndexes, count/distinct/findAndModify, drop commands | 3-5 d | indexed queries use the SQLite index; admin commands ok | design |
 
 **Gate after phase 0**: PASSED (see the wire-version findings above) —
@@ -328,6 +327,45 @@ $each, update_many, upsert both directions).
   rewritten), atomic insert batches, bool==int comparison, type
   bracketing best-effort, extJSON wrapper ambiguity, databases must
   exist (no implicit database creation).
+
+## Phase 3 as implemented (deviation + gaps)
+
+Aggregation landed in `serve/aggregate.py` (pipeline execution) +
+`matches_filter` in `serve/mql.py` (Python-side filter semantics) +
+the `aggregate` command in `serve/mongowire.py`, tested by
+`tests/test_mongodb_aggregate.py` (13 tests) plus a dev-only pymongo
+4.20.3 integration run (7 checks, all passing: $match/$group/$sort,
+all accumulators, $unwind+$group, $unwind preserve + $addFields +
+$project + $count, $skip/$limit, driver-side batching, $lookup
+refused cleanly).
+
+- **DEVIATION — stages run in Python, not SQL.** The original design
+  mapped $group to GROUP BY and $unwind to json_each joins. Stages
+  now execute in Python over documents fetched through the read path
+  (same precedent as phase 2 moving updates to fetch-transform):
+  exact MongoDB semantics for $group/$unwind/$project combinations
+  are far easier to guarantee, and the ephemeral-side constraint is
+  unchanged — all compute happens on the locally materialized copy.
+  Leading `$match` stages are additionally pushed down as a SQL WHERE
+  pre-filter (they still run in Python for exact semantics; the SQL
+  side only narrows the fetch).
+- **Stages**: $match (full phase-1/2 operator set via the Python
+  matcher), $project (inclusion/exclusion/dotted + field-path and
+  literal computed fields), $addFields/$set, $group ($sum/$avg/
+  $min/$max/$first/$last/$count/$push/$addToSet, null and compound
+  _id keys), $sort (multi-key, missing-first), $skip/$limit, $unwind
+  (preserveNullAndEmptyArrays, includeArrayIndex, non-array scalars
+  pass through like MongoDB), $count. Results batch out through the
+  same cursor mechanism as find (getMore/killCursors work).
+- **Refused cleanly (BadValue)**: $lookup (deferred by decision),
+  $facet, $graphLookup, $out, $merge, expression operators ($add,
+  $concat, ...), unknown stages. Stage names are validated before any
+  data is fetched.
+- **Gaps**: cross-type $sort/$min/$max ordering is best-effort
+  (type-name fallback — the type-bracketing gap); $sum/$avg ignore
+  non-numeric values; $push skips null-valued fields (missing vs null
+  indistinguishable after expression evaluation); expression
+  operators are not implemented.
 
 ## Risks and mitigations
 
