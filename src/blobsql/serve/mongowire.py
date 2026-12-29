@@ -1,12 +1,16 @@
-"""MongoDB wire protocol frontend (phases 0-1: handshake + CRUD).
+"""MongoDB wire protocol frontend (phases 0-2: handshake, CRUD, query depth).
 
 Speaks OP_MSG (2013) plus the legacy OP_QUERY (2004) initial handshake
 that current drivers still use for the first `hello`/`isMaster` on
 `admin.$cmd`. Phase 0 commands: hello (isMaster alias), buildInfo,
-ping, endSessions. Phase 1 commands: insert, find, update, delete,
-getMore, killCursors, listDatabases, listCollections. Everything else
-answers CommandNotFound (59) cleanly. Trust auth only for now
-(decision: functionality first); non-trust backends are refused with
+ping, endSessions. Phase 1: insert, find, update, delete, getMore,
+killCursors, listDatabases, listCollections. Phase 2: $regex,
+$elemMatch/$all/$size, subdocument/array equality, dotted projections,
+update operators ($inc/$push/$pull/$addToSet with $each), multi-update,
+upsert, and the create command (collection creation -> SQLite CREATE
+TABLE in the same namespace). Everything else answers
+CommandNotFound (59) cleanly. Trust auth only for now (decision:
+functionality first); non-trust backends are refused with
 Unauthorized (13).
 
 The hello response deliberately omits logicalSessionTimeoutMinutes
@@ -30,6 +34,7 @@ translation lives in serve/mql.py.
 from __future__ import annotations
 
 import datetime as _dt
+import re
 import socket
 import sqlite3
 import struct
@@ -39,9 +44,9 @@ from ..reader import Reader
 from ..writer import WriteSession
 from . import Backend, ConnectionState, UnknownDatabase
 from .bson import (BsonError, ObjectId, decode_document, encode_document)
-from .mql import (MqlError, apply_projection, dumps_document,
-                  id_column_value, loads_document, replacement_document,
-                  translate_filter, translate_sort, translate_update)
+from .mql import (MqlError, apply_projection, apply_update, dumps_document,
+                  id_column_value, loads_document, translate_filter,
+                  translate_sort, upsert_base)
 
 # -- op codes ------------------------------------------------------------------------
 
@@ -69,6 +74,7 @@ ERR_UNAUTHORIZED = 13
 ERR_NAMESPACE_NOT_FOUND = 26
 ERR_COMMAND_NOT_FOUND = 59
 ERR_CURSOR_NOT_FOUND = 43
+ERR_NAMESPACE_EXISTS = 48
 ERR_DUPLICATE_KEY = 11000
 
 _ERROR_NAMES = {
@@ -78,6 +84,7 @@ _ERROR_NAMES = {
     ERR_NAMESPACE_NOT_FOUND: "NamespaceNotFound",
     ERR_COMMAND_NOT_FOUND: "CommandNotFound",
     ERR_CURSOR_NOT_FOUND: "CursorNotFound",
+    ERR_NAMESPACE_EXISTS: "NamespaceExists",
     ERR_DUPLICATE_KEY: "DuplicateKey",
 }
 
@@ -116,6 +123,18 @@ def _quote_coll(name: str) -> str:
     if not name or "\x00" in name:
         raise MongoError(ERR_BAD_VALUE, f"invalid collection name {name!r}")
     return '"' + name.replace('"', '""') + '"'
+
+
+def _regexp_impl(pattern, value):
+    """SQLite regexp(pattern, value) for $regex. Patterns are validated
+    at translation time; non-string fields never match (MongoDB semantics).
+    Python re is close to PCRE for common patterns (documented gap)."""
+    if not isinstance(value, str):
+        return 0
+    try:
+        return 1 if re.search(pattern, value) else 0
+    except re.error:
+        return 0
 
 
 class MongoHandler:
@@ -317,6 +336,8 @@ class MongoHandler:
             return self._cmd_listdatabases()
         if cmd == "listCollections":
             return self._cmd_listcollections(doc)
+        if cmd == "create":
+            return self._cmd_create(doc)
         raise MongoError(ERR_COMMAND_NOT_FOUND, f"no such command: {cmd}")
 
     # -- engine access (read path / write path, same batching as COPY) ----------
@@ -336,21 +357,29 @@ class MongoHandler:
     def _read_conn(self, state: ConnectionState) -> sqlite3.Connection:
         reader = Reader(state.container, state.db_name,
                         self.backend._snapdir(state))
-        return reader.connect()
+        return self._prepare_conn(reader.connect())
+
+    @staticmethod
+    def _prepare_conn(conn: sqlite3.Connection) -> sqlite3.Connection:
+        conn.create_function("regexp", 2, _regexp_impl)
+        return conn
 
     def _write(self, state: ConnectionState, run):
         """Run run(conn) in one autocommit write session: lease held, one
         manifest CAS per commit (or one WAL entry in WAL mode) - the same
         batching COPY uses. run must be re-runnable (WAL retries)."""
+        def prepared(conn):
+            return run(self._prepare_conn(conn))
+
         if self.backend.wal:
-            return self.backend._wal_write(state, run)
+            return self.backend._wal_write(state, prepared)
         with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
                           consistency=self.backend._consistency_for(state),
                           lease_wait=self.backend.lease_wait) as session:
             conn = session.connect()
             try:
-                result = run(conn)
+                result = prepared(conn)
                 conn.commit()
             finally:
                 conn.close()
@@ -511,46 +540,103 @@ class MongoHandler:
         if not isinstance(updates, list):
             raise MongoError(ERR_BAD_VALUE, "updates must be an array")
         state = self._state_for(db)
+        # Validate every update spec upfront (MongoDB validates even when
+        # nothing matches); apply_update on an empty doc is a dry run.
+        for u in updates:
+            if not isinstance(u, dict):
+                raise MongoError(ERR_BAD_VALUE,
+                                 "update entries must be objects")
+            if "u" not in u:
+                raise MongoError(ERR_BAD_VALUE,
+                                 "update entry requires a 'u' document")
+            try:
+                apply_update({}, u["u"])
+            except MqlError as e:
+                raise MongoError(ERR_BAD_VALUE, str(e))
         if not updates or not self._collection_exists(state, coll):
-            return {"ok": 1.0, "n": 0, "nModified": 0}
+            if updates and any(u.get("upsert") for u in updates):
+                pass  # upsert into a missing collection creates it below
+            else:
+                return {"ok": 1.0, "n": 0, "nModified": 0}
         table = _quote_coll(coll)
-        counts = [0, 0]
 
         def run(conn):
-            for u in updates:
-                if not isinstance(u, dict):
-                    raise MongoError(ERR_BAD_VALUE,
-                                     "update entries must be objects")
-                if u.get("upsert"):
-                    raise MongoError(ERR_BAD_VALUE,
-                                     "upsert is not implemented yet (phase 2)")
-                if u.get("multi"):
-                    raise MongoError(ERR_BAD_VALUE,
-                                     "multi update is not implemented yet "
-                                     "(phase 2)")
-                where, params = translate_filter(u.get("q"))
+            # Fresh counts per call: WAL retries re-run the whole unit.
+            result = {"n": 0, "nModified": 0, "upserted": []}
+            conn.execute(f"CREATE TABLE IF NOT EXISTS {table} "
+                         f"(_id BLOB PRIMARY KEY, doc TEXT)")
+            for index, u in enumerate(updates):
+                q = u.get("q") or {}
                 uu = u.get("u")
-                translated = translate_update(uu)
-                target = (f"_id IN (SELECT _id FROM {table} "
-                          f"WHERE {where} LIMIT 1)")
-                if translated is None:
-                    sql = (f"UPDATE {table} SET doc = json_set(?, '$._id', "
-                           f"json(json_extract(doc, '$._id'))) "
-                           f"WHERE {target}")
-                    cur = conn.execute(sql, [replacement_document(uu)]
-                                       + params)
-                else:
-                    expr, eparams = translated
-                    sql = f"UPDATE {table} SET doc = {expr} WHERE {target}"
-                    cur = conn.execute(sql, eparams + params)
-                counts[0] += max(cur.rowcount, 0)
-                counts[1] += max(cur.rowcount, 0)
-            return counts[0]
+                multi = bool(u.get("multi"))
+                upsert = bool(u.get("upsert"))
+                where, params = translate_filter(q)
+                sql = f"SELECT _id, doc FROM {table} WHERE {where}"
+                if not multi:
+                    sql += " LIMIT 1"
+                rows = conn.execute(sql, params).fetchall()
+                if not rows:
+                    if not upsert:
+                        continue
+                    # upsert: base doc from the query's equality fields,
+                    # then apply the update spec to it
+                    base = upsert_base(q)
+                    if "_id" not in base:
+                        base["_id"] = ObjectId.generate()
+                    newdoc = apply_update(base, uu)
+                    if "_id" not in newdoc:
+                        newdoc["_id"] = base["_id"]
+                    conn.execute(f"INSERT INTO {table} (_id, doc) "
+                                 f"VALUES (?, ?)",
+                                 (id_column_value(newdoc["_id"]),
+                                  dumps_document(newdoc)))
+                    result["n"] += 1
+                    result["upserted"].append(
+                        {"index": index, "_id": newdoc["_id"]})
+                    continue
+                for _id, doctext in rows:
+                    newdoc = apply_update(loads_document(doctext), uu)
+                    conn.execute(f"UPDATE {table} SET doc = ? "
+                                 f"WHERE _id = ?",
+                                 (dumps_document(newdoc), _id))
+                    result["n"] += 1
+                    result["nModified"] += 1
+            return result
+
+        result = self._write(state, run)
+        # n == nModified: we rewrite every matched doc (documented gap;
+        # SQLite rowcount cannot distinguish matched from modified).
+        response = {"ok": 1.0, "n": result["n"],
+                    "nModified": result["nModified"]}
+        if result["upserted"]:
+            response["upserted"] = result["upserted"]
+        return response
+
+    def _cmd_create(self, doc: dict) -> dict:
+        """create command -> SQLite CREATE TABLE in the same namespace
+        (shared-namespace decision: the collection is immediately
+        visible to pgwire/SQLite as the table (_id, doc))."""
+        db = doc.get("$db", "admin")
+        coll = doc.get("create")
+        if not isinstance(coll, str) or not coll:
+            raise MongoError(ERR_BAD_VALUE, "create requires a collection name")
+        for opt in ("capped", "size", "max", "timeseries", "clusteredIndex",
+                    "expireAfterSeconds"):
+            if doc.get(opt):
+                raise MongoError(ERR_BAD_VALUE,
+                                 f"create option {opt!r} is not supported")
+        state = self._state_for(db)
+        if self._collection_exists(state, coll):
+            raise MongoError(ERR_NAMESPACE_EXISTS,
+                             f"collection already exists: {coll}")
+        table = _quote_coll(coll)
+
+        def run(conn):
+            conn.execute(f"CREATE TABLE {table} "
+                         f"(_id BLOB PRIMARY KEY, doc TEXT)")
 
         self._write(state, run)
-        # n == nModified: SQLite rowcount cannot distinguish matched from
-        # modified (documented gap).
-        return {"ok": 1.0, "n": counts[0], "nModified": counts[1]}
+        return {"ok": 1.0}
 
     def _cmd_delete(self, doc: dict, sequences: dict[str, list]) -> dict:
         db = doc.get("$db", "admin")

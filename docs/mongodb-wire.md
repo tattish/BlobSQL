@@ -1,10 +1,11 @@
 # MongoDB wire protocol frontend — design
 
-Status: **phases 0-1 done** (BSON codec, OP_MSG + legacy OP_QUERY
-framing, handshake, CRUD: insert/find/update/delete, cursors, list
-commands; pymongo 4.20.3 does real CRUD — phase-1 exit criteria met).
-Phases 2-4 remain design. Effort
-estimate: **4-8 weeks** for a
+Status: **phases 0-2 done** (BSON codec, OP_MSG + legacy OP_QUERY
+framing, handshake, CRUD, query depth: $regex, $elemMatch/$all/$size,
+subdocument/array equality, dotted projections, update operators,
+multi-update, upsert, create command; pymongo 4.20.3 does real CRUD +
+phase-2 operators — exit criteria met). Phases 3-4 remain design.
+Effort estimate: **4-8 weeks** for a
 useful subset (pymongo does real CRUD + basic aggregation); driver-GUI
 compatibility (mongosh, Compass) is explicitly out of scope — open-ended,
 the same trap as pgAdmin's browser tree.
@@ -218,7 +219,7 @@ filters are documented as best-effort. Validate against pymongo in tests.
 |---|---|---|---|---|
 | 0 — spike | BSON codec, OP_MSG framing, `hello`/`buildInfo`/`ping`, trust auth | 3-5 d | pymongo connects, `ping` ok; **wire-version decision gate settled** | **done** (this slice; gate passed, wire 8..13 advertised) |
 | 1 — CRUD | insert/find/update/delete, `_id`, cursors, list commands, flat-doc operators | 5-10 d | pymongo `insert_many`/`find`/`update_one`/`delete_many` roundtrip | **done** (this slice; see "Phase 1 as implemented" below) |
-| 2 — query depth | nested docs, arrays, `$regex`, projections, update operators, upsert | 5-10 d | operator test matrix green vs pymongo | design |
+| 2 — query depth | nested docs, arrays, `$regex`, projections, update operators, upsert | 5-10 d | operator test matrix green vs pymongo | **done** (this slice; see "Phase 2 as implemented" below) |
 | 3 — aggregation | pipeline subset on the ephemeral copy | 5-10 d | `$match/$group/$sort/$unwind` pipelines match pymongo results | design |
 | 4 — indexes+admin | createIndexes, count/distinct/findAndModify, drop commands | 3-5 d | indexed queries use the SQLite index; admin commands ok | design |
 
@@ -252,25 +253,23 @@ round-trips, list commands, driver-side getMore batching).
   (`CREATE TABLE IF NOT EXISTS` in the same write session), like
   MongoDB. find/update/delete on a missing collection return empty
   results / zero counts, not errors.
-- **Filter operators implemented**: equality (incl. `{f: null}`
-  matching null *and* missing), `$gt/$gte/$lt/$lte/$ne` ($ne also
-  matches missing), `$in`, `$exists`, `$and`/`$or`/`$nor`, dot
-  notation (`a.b`, `a.0` -> `$.a[0]`), `_id` column comparisons, and
-  wrapper sub-path comparison for ObjectId/datetime/binary values.
-  Everything else (regex, $elemMatch, subdocument/array equality...)
-  raises a clean BadValue (2) - phase 2.
-- **update**: `$set`/`$unset` via `json_set`/`json_remove` chains and
-  replacement style (existing `_id` re-injected via SQL) are
-  implemented; `multi` and `upsert` are refused with BadValue
-  (phase 2). Gaps: `n == nModified` (SQLite rowcount cannot
-  distinguish matched from modified), and a replacement document
-  carrying a different `_id` silently keeps the old one instead of
-  erroring.
+- **Filter operators implemented** (phase 1): equality (incl.
+  `{f: null}` matching null *and* missing), `$gt/$gte/$lt/$lte/$ne`
+  ($ne also matches missing), `$in`, `$exists`, `$and`/`$or`/`$nor`,
+  dot notation (`a.b`, `a.0` -> `$.a[0]`), `_id` column comparisons,
+  and wrapper sub-path comparison for ObjectId/datetime/binary values.
+  `$regex`/`$elemMatch`/`$all`/`$size` and subdocument/array equality
+  arrived in phase 2 (see below); anything still unsupported raises a
+  clean BadValue (2).
+- **update**: `$set`/`$unset` and replacement style (phase 1);
+  `$inc`/`$push`/`$pull`/`$addToSet`, multi and upsert arrived in
+  phase 2 (see below). Gaps: `n == nModified`, and insert batches are
+  atomic (see below).
 - **insert batches are atomic** (one write session, all-or-nothing)
   where MongoDB ordered inserts keep the earlier successes on error.
-- **Projection** is top-level inclusion/exclusion only (dotted paths
-  phase 2); mixing inclusion and exclusion (except `_id: 0`) is
-  refused.
+- **Projection** is inclusion/exclusion with dotted path support
+  (dotted paths arrived in phase 2); mixing inclusion and exclusion
+  (except `_id: 0`) is refused.
 - **Cursors** are per-connection with no server-side timeouts;
   `getMore` on a dead cursor answers CursorNotFound (43).
 - **collation** is refused (BadValue) rather than silently ignored;
@@ -284,6 +283,51 @@ round-trips, list commands, driver-side getMore batching).
   type comparison ordering (type bracketing) is best-effort; a stored
   single-key `{"$oid": ...}`-shaped user document reads back as an
   ObjectId (the same ambiguity real drivers have with Extended JSON).
+
+## Phase 2 as implemented (deviations and gaps)
+
+Query depth landed in `serve/mql.py` + `serve/mongowire.py`, tested by
+`tests/test_mongodb_crud.py` (phase-2 tests) plus a dev-only pymongo
+4.20.3 integration run (19 checks, all passing: create_collection,
+$regex with options and BSON-compiled patterns, $elemMatch/$all/$size,
+subdocument equality, dotted projection, $inc/$push/$addToSet/$pull/
+$each, update_many, upsert both directions).
+
+- **$regex** runs through a `regexp(pattern, value)` function
+  registered on every read and write connection; MongoDB options map
+  to Python inline flags (i/m/s/x; `u` ignored, `l` refused). Python
+  `re` is close to PCRE for common patterns (documented gap);
+  non-string fields never match; invalid patterns are refused at
+  translation time with BadValue.
+- **$elemMatch/$all/$size** translate to `json_each` subqueries with
+  a `json_type = 'array'` guard (non-array fields never match).
+  `$elemMatch` supports both field conditions and operator conditions
+  on the element itself. `$all` supports scalar elements (document/
+  array elements refused cleanly).
+- **Exact subdocument/array equality** compares JSON text
+  (order-sensitive, like MongoDB); documents written outside this
+  frontend with different formatting may not match (documented gap).
+- **Dotted projections** (inclusion and exclusion) are supported.
+- **Updates unified on a fetch-transform-update path** inside the
+  command's write session (deviation from the phase-1 pure-SQL
+  json_set approach): one lease + one manifest CAS per command, so
+  the read-modify-write is safe. Operators: $set/$unset/$inc/$push/
+  $addToSet (with $each)/$pull (equality, operator and subdocument
+  conditions), replacement style (now properly refuses _id changes).
+  Update specs are validated upfront even when nothing matches.
+- **multi-update and upsert** implemented; upsert builds the base
+  document from the query's equality fields, honors a queried `_id`,
+  generates an ObjectId otherwise, and creates a missing collection.
+  Response carries `upserted: [{index, _id}]`.
+- **create command** (user-requested addition): `create` maps to
+  SQLite `CREATE TABLE (_id BLOB PRIMARY KEY, doc TEXT)` in the same
+  namespace — the collection is immediately visible to pgwire/SQLite.
+  Existing collection -> NamespaceExists (48); capped/size/max/
+  timeseries/clusteredIndex/expireAfterSeconds options refused.
+- Gaps carried forward: `n == nModified` (every matched doc is
+  rewritten), atomic insert batches, bool==int comparison, type
+  bracketing best-effort, extJSON wrapper ambiguity, databases must
+  exist (no implicit database creation).
 
 ## Risks and mitigations
 
