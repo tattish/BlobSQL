@@ -202,7 +202,8 @@ def main(argv=None) -> int:
                                      "and Python API are unchanged)")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=5432)
-    s.add_argument("--protocol", choices=["pgwire"], default="pgwire",
+    s.add_argument("--protocol", choices=["pgwire", "mongodb"],
+                   default="pgwire",
                    help="wire protocol frontend (further dialects planned)")
     s.add_argument("--auth", choices=["trust", "password", "md5", "scram"],
                    default="trust")
@@ -437,6 +438,7 @@ def main(argv=None) -> int:
         from .serve import (Backend, InstanceMapRouter, RootPrefixRouter,
                             Server, WalApplier)
         from .serve.pgwire import PGHandler
+        from .serve.mongowire import MongoHandler
 
         def _load_json_map(src, key):
             """Load a JSON map from a file path or an inline config value."""
@@ -500,7 +502,7 @@ def main(argv=None) -> int:
                 router = InstanceMapRouter(instances,
                                            default_db=args.default_db)
             backend = Backend(None, snapdir, router=router, **backend_kwargs)
-        handler = {"pgwire": PGHandler}[args.protocol]
+        handler = {"pgwire": PGHandler, "mongodb": MongoHandler}[args.protocol]
         server = Server(backend, handler, args.host, args.port)
         port = server.start()
         applier = None

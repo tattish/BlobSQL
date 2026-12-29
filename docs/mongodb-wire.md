@@ -1,9 +1,29 @@
 # MongoDB wire protocol frontend — design
 
-Status: **design** (not implemented). Effort estimate: **4-8 weeks** for a
+Status: **phase 0 done** (BSON codec, OP_MSG + legacy OP_QUERY
+framing, handshake; pymongo 4.20.3 connects and pings — wire-version
+gate passed, 8..13 advertised). Phases 1-4 remain design. Effort
+estimate: **4-8 weeks** for a
 useful subset (pymongo does real CRUD + basic aggregation); driver-GUI
 compatibility (mongosh, Compass) is explicitly out of scope — open-ended,
 the same trap as pgAdmin's browser tree.
+
+## Decisions (resolved with the user)
+
+1. **Namespace**: one shared namespace per container — a MongoDB
+   collection is the SQLite table `(_id BLOB PRIMARY KEY, doc TEXT)` in
+   the same database pgwire serves, so the same store is queryable three
+   ways: MongoDB wire, pgwire, and direct SQLite. Namespace/tablespace
+   per container can be introduced later; for now one namespace handles
+   all three.
+2. **Auth**: second-level problem — first slices go for functionality
+   (trust mode, no auth); SCRAM-SHA-256 via `saslStart`/`saslContinue`
+   (reusing `scram.py`) comes later.
+3. **Multi-document ACID transactions**: out of scope (single-document
+   atomicity only); drivers' transaction API fails cleanly.
+4. **Aggregation depth**: the phase-3 subset is enough for now;
+   `$lookup` is deferred, documented, with a plan for later
+   implementation.
 
 ## Goals
 
@@ -103,13 +123,20 @@ Response fields: `ok: 1`, `isWritablePrimary: true` (+ legacy `ismaster`),
 (disables driver sessions/lsid), `setName`/`hosts` (no replica set),
 `msg` (no sharding), `compression` (no OP_COMPRESSED).
 
-**Wire version is the phase-0 decision gate.** Candidates: wire 8-17
-(MongoDB 4.2-6.0). Too new → drivers enable retryable writes, `$clusterTime`,
-sessions, and send commands we don't implement; too old → current pymongo
-refuses to connect. The spike determines the minimum current pymongo
-accepts and the maximum we can honor; report the lowest workable version.
-Drivers also send client metadata and possibly `speculativeAuthenticate`
-in `hello` — ignore both; auth proceeds via `saslStart`.
+**Wire version is the phase-0 decision gate — SETTLED by the spike**
+(pymongo 4.20.3 in WSL, latest 4.x). Findings:
+
+- Current pymongo refuses `maxWireVersion` < 9 (MongoDB 4.4) with
+  `ConfigurationError`; connect + `ping` validated at every range from
+  8..9 up to 8..25.
+- **Advertised range: min 8, max 13 (MongoDB 4.2-5.0)** — above the
+  current-driver minimum, well below the newest wire versions, so
+  drivers enable the least extra command surface.
+- The legacy OP_QUERY initial handshake on `admin.$cmd` is **required**
+  (current drivers still use it for the first `hello`/`isMaster`) and
+  is implemented; after `helloOk: true` drivers switch to OP_MSG.
+- Gate passed: pymongo connects, `ping` and `hello` succeed, topology
+  resolves to Single (standalone) with no replica-set discovery.
 
 ### Auth
 
@@ -186,24 +213,24 @@ filters are documented as best-effort. Validate against pymongo in tests.
 
 ## Phased plan
 
-| Phase | Scope | Effort | Exit criteria |
-|---|---|---|---|
-| 0 — spike | BSON codec, OP_MSG framing, `hello`/`buildInfo`/`ping`, trust auth | 3-5 d | pymongo connects, `ping` ok; **wire-version decision gate settled** |
-| 1 — CRUD | insert/find/update/delete, `_id`, cursors, list commands, flat-doc operators | 5-10 d | pymongo `insert_many`/`find`/`update_one`/`delete_many` roundtrip |
-| 2 — query depth | nested docs, arrays, `$regex`, projections, update operators, upsert | 5-10 d | operator test matrix green vs pymongo |
-| 3 — aggregation | pipeline subset on the ephemeral copy | 5-10 d | `$match/$group/$sort/$unwind` pipelines match pymongo results |
-| 4 — indexes+admin | createIndexes, count/distinct/findAndModify, drop commands | 3-5 d | indexed queries use the SQLite index; admin commands ok |
+| Phase | Scope | Effort | Exit criteria | Status |
+|---|---|---|---|---|
+| 0 — spike | BSON codec, OP_MSG framing, `hello`/`buildInfo`/`ping`, trust auth | 3-5 d | pymongo connects, `ping` ok; **wire-version decision gate settled** | **done** (this slice; gate passed, wire 8..13 advertised) |
+| 1 — CRUD | insert/find/update/delete, `_id`, cursors, list commands, flat-doc operators | 5-10 d | pymongo `insert_many`/`find`/`update_one`/`delete_many` roundtrip | design |
+| 2 — query depth | nested docs, arrays, `$regex`, projections, update operators, upsert | 5-10 d | operator test matrix green vs pymongo | design |
+| 3 — aggregation | pipeline subset on the ephemeral copy | 5-10 d | `$match/$group/$sort/$unwind` pipelines match pymongo results | design |
+| 4 — indexes+admin | createIndexes, count/distinct/findAndModify, drop commands | 3-5 d | indexed queries use the SQLite index; admin commands ok | design |
 
-**Gate after phase 0**: if no candidate wire version satisfies current
-pymongo without pulling in unimplemented command surface, stop and
-reassess before spending phase-1 effort. Total to "pymongo does real
-work": **4-8 weeks** (20-40 person-days).
+**Gate after phase 0**: PASSED (see the wire-version findings above) —
+current pymongo connects and pings against the advertised range, so
+phase-1 effort is justified. Total to "pymongo does real work":
+**4-8 weeks** (20-40 person-days), phase 0 spent.
 
 ## Risks and mitigations
 
-1. **Wire-version negotiation** (biggest unknown) — phase-0 spike with
-   real pymongo before any further commitment; report the lowest
-   workable version; never advertise sessions/replica set/sharding.
+1. **Wire-version negotiation** (biggest unknown) — RESOLVED by the
+   phase-0 spike: pymongo 4.20.3 requires maxWireVersion >= 9; we
+   advertise 8..13. Never advertise sessions/replica set/sharding.
 2. **MQL→SQL translation long tail** — every operator is a case;
    `$elemMatch` through arrays is the fiddliest. Mitigation: operator
    matrix tests against pymongo as oracle; refuse unsupported operators
@@ -245,18 +272,13 @@ work": **4-8 weeks** (20-40 person-days).
   bypassing the server.
 - Full existing suite must stay green (the frontend is additive).
 
-## Open questions (input needed)
+## Open questions (resolved)
 
-1. **Wire version target** — settled by the phase-0 spike; confirm the
-   pymongo version we test against (latest 4.x in WSL).
-2. **Namespace sharing**: should a MongoDB collection be visible to
-   pgwire as a table `(_id, doc)` in the same database, or should mongo
-   databases live in a separate container/prefix? Recommendation: shared
-   namespace with the mapping documented — one store, two dialects — but
-   it needs your call.
-3. **Auth**: is trust mode acceptable for the first release, with SCRAM
-   later, or is auth a day-one requirement?
-4. **Multi-document transactions**: confirm out of scope (single-document
-   atomicity only); drivers' transaction API would fail cleanly.
-5. **Aggregation depth**: is the phase-3 subset enough, or is `$lookup`
-   a day-one requirement?
+1. **Wire version target** — settled by the phase-0 spike; pymongo
+   latest 4.x in WSL is the test target.
+2. **Namespace sharing** — RESOLVED: shared namespace, one store two
+   (three) dialects; see Decisions above.
+3. **Auth** — RESOLVED: trust mode first, SCRAM later; see Decisions.
+4. **Multi-document transactions** — RESOLVED: out of scope.
+5. **Aggregation depth** — RESOLVED: phase-3 subset, `$lookup`
+   deferred with documentation.
