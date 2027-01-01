@@ -38,6 +38,17 @@ blobsql — see [instances-and-branching.md](instances-and-branching.md).
   MongoDB wire protocol frontend (`mongowire.py` + `mql.py` +
   `aggregate.py` + `bson.py`) is the proof; see
   [mongodb-wire.md](mongodb-wire.md).
+- **Ephemeral-process emulation for unmappable features.** A
+  PostgreSQL feature with no SQLite mapping may be implemented inside
+  the ephemeral Python server process (creative BLOB/TEXT storage
+  mappings with per-type codecs; PostgreSQL functions executed in
+  Python with pre/post filtering around the SQLite query) — under the
+  hard constraint that the process holds no authoritative state: all
+  emulated state lives in the same blobsql database as ordinary tables
+  through the normal write path. Every emulation documents its
+  pushdown path as a future step. First application: running Unity
+  Catalog OSS on pgwire — see
+  [unity-catalog-pgwire.md](unity-catalog-pgwire.md).
 
 ## Architecture
 

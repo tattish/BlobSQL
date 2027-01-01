@@ -290,6 +290,9 @@ Backlog for the next implementation phases:
 [docs/implementation-plan.md](docs/implementation-plan.md).
 Building hosted, branchable database instances on blobsql:
 [docs/instances-and-branching.md](docs/instances-and-branching.md).
+Evaluation of running Unity Catalog OSS on the pgwire interface
+(verified with the real PostgreSQL JDBC driver):
+[docs/unity-catalog-pgwire.md](docs/unity-catalog-pgwire.md).
 
 ### MongoDB wire interface (mongodb)
 
