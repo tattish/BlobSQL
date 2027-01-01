@@ -757,16 +757,10 @@ _FOR_LOCK_RE = re.compile(
     r"\s+FOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b[^;]*$",
     re.I | re.S)
 
-# ALTER TABLE ... ALTER [COLUMN] ... (SET DATA) TYPE ...: SQLite's
-# dynamic typing makes the type change semantically vacuous for stored
-# values, so the statement is intercepted as a no-op in _run_one (not
-# rewritten here). Pushdown later would be a table-rebuild migration.
-_ALTER_COLUMN_TYPE_RE = re.compile(
-    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?"
-    r"(?:\"[^\"]+\"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:\"[^\"]+\"|[A-Za-z_][\w$]*))?"
-    r"\s+ALTER\s+(?:COLUMN\s+)?"
-    r"(?:\"[^\"]+\"|[A-Za-z_][\w$]*)"
-    r"\s+(?:SET\s+DATA\s+)?TYPE\b", re.I | re.S)
+# ALTER TABLE ... ALTER [COLUMN] ... (SET DATA) TYPE ..., ADD CONSTRAINT
+# and DROP CONSTRAINT: SQLite cannot run these natively, so _run_one
+# hands them to serve/altersql.py, which rebuilds the table with the
+# rewritten CREATE TABLE statement (see docs/unity-catalog-pgwire.md).
 
 
 def rewrite_sql(sql: str) -> str:
@@ -1451,6 +1445,23 @@ class Backend:
             res = self._handle_guc(state, sql, "SHOW")
             return (res.columns, res.rows,
                     [25] * len(res.columns))  # 25 = text
+        # Intercepted metadata shapes need a RowDescription too (same
+        # lesson as SHOW): answer them here exactly as _run_one would.
+        from . import jdbcmeta
+        kind = jdbcmeta.match(sql)
+        if kind is not None:
+            if state.in_tx:
+                return jdbcmeta.answer(kind, state.tx_conn, sql,
+                                       params or [], state.wire_name, state)
+            reader = Reader(state.container, state.db_name,
+                            self._snapdir(state))
+            conn = reader.connect()
+            self._prepare_conn(conn, state.wire_name)
+            try:
+                return jdbcmeta.answer(kind, conn, sql, params or [],
+                                       state.wire_name, state)
+            finally:
+                conn.close()
         if keyword not in READ_KEYWORDS:
             return None
         if state.in_tx:
@@ -1487,6 +1498,7 @@ class Backend:
         """Register PostgreSQL-compatible scalar functions on a connection."""
         conn.create_function("version", 0, lambda: "PostgreSQL 16.0 (blobsql)")
         conn.create_function("current_database", 0, lambda: display_name)
+        conn.create_function("current_schema", 0, lambda: "public")
         conn.create_function("current_setting", 1, _current_setting)
         conn.create_function("pg_encoding_to_char", 1, lambda _e: "UTF8")
         conn.create_function("to_regclass", 1,
@@ -1648,6 +1660,14 @@ class Backend:
                    (2951, "_uuid"), (1115, "_timestamp"), (1182, "_date"),
                    (1185, "_timestamptz"), (1231, "_numeric"))
     _TYPENAME_OID = {name: oid for oid, name in _BASE_TYPES}
+    # pg_type.typlen for the emulated catalog (pgjdbc's getMaxNameLength
+    # reads it for the 'name' type; -1 = variable length).
+    _PG_TYPLEN = {
+        "bool": 1, "bytea": -1, "int8": 8, "int2": 2, "int4": 4,
+        "text": -1, "float4": 4, "float8": 8, "varchar": -1, "date": 4,
+        "timestamp": 8, "timestamptz": 8, "numeric": -1, "uuid": 16,
+        "json": -1, "jsonb": -1,
+    }
     _TYPENAME_DATA_TYPE = {
         "bool": "boolean", "bytea": "bytea", "int8": "bigint",
         "int2": "smallint", "int4": "integer", "text": "text",
@@ -1745,7 +1765,8 @@ class Backend:
             "attidentity TEXT)")
         conn.execute(
             "CREATE TABLE pg_catalog.pg_type (oid INTEGER, typname TEXT, "
-            "typnamespace INTEGER, typrelid INTEGER, typtype TEXT)")
+            "typnamespace INTEGER, typrelid INTEGER, typtype TEXT, "
+            "typlen INTEGER)")
         conn.execute(
             "CREATE TABLE pg_catalog.pg_description (objoid INTEGER, "
             "objsubid INTEGER, description TEXT)")
@@ -1771,8 +1792,11 @@ class Backend:
 
         tables_rows, columns_rows, pg_tables_rows = [], [], []
         class_rows, attribute_rows, type_rows, index_rows = [], [], [], []
-        type_rows.extend((oid, name, 2, 0, "b")
+        # typlen feeds pgjdbc's getMaxNameLength (name -> 64); the 'name'
+        # type row itself is required by the same query.
+        type_rows.extend((oid, name, 2, 0, "b", self._PG_TYPLEN.get(name, -1))
                          for oid, name in self._BASE_TYPES)
+        type_rows.append((19, "name", 2, 0, "b", 64))
         for i, (name, obj_type) in enumerate(tables):
             table_oid = 100 + i
             relkind = "v" if obj_type == "view" else "r"
@@ -1782,7 +1806,7 @@ class Backend:
             if obj_type == "table":
                 pg_tables_rows.append(("public", name, ""))
             # composite row type for the table (pg_type.typtype = 'c')
-            type_rows.append((10000 + i, name, 1, table_oid, "c"))
+            type_rows.append((10000 + i, name, 1, table_oid, "c", -1))
             for pos, col in enumerate(
                     conn.execute(
                         f"PRAGMA main.table_info({quote_ident(name)})"
@@ -1827,11 +1851,16 @@ class Backend:
             "INSERT INTO pg_catalog.pg_attribute VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             attribute_rows)
         conn.executemany(
-            "INSERT INTO pg_catalog.pg_type VALUES (?, ?, ?, ?, ?)", type_rows)
+            "INSERT INTO pg_catalog.pg_type VALUES (?, ?, ?, ?, ?, ?)",
+            type_rows)
         conn.executemany(
             "INSERT INTO pg_catalog.pg_indexes VALUES (?, ?, ?)", index_rows)
-        # pg_description, pg_constraint, pg_settings stay empty (LEFT JOINed
-        # or counted by clients; constraints are not emulated yet).
+        # pgjdbc's getMaxIndexKeys reads max_index_keys from pg_settings.
+        conn.executemany(
+            "INSERT INTO pg_catalog.pg_settings VALUES (?, ?)",
+            [("max_index_keys", "32")])
+        # pg_description and pg_constraint stay empty (LEFT JOINed or
+        # counted by clients; constraints are answered by serve/jdbcmeta.py).
         for view in self._UNQUALIFIED_VIEWS:
             conn.execute(
                 f"CREATE TEMP VIEW {quote_ident(view)} AS "
@@ -1989,14 +2018,24 @@ class Backend:
     def _run_one(self, conn: sqlite3.Connection, stmt: str, keyword: str,
                  params: list | None = None,
                  state: ConnectionState | None = None) -> Result:
-        if (keyword == "ALTER"
-                and _ALTER_COLUMN_TYPE_RE.match(_strip_leading_comments(stmt))):
-            # ALTER TABLE ... ALTER COLUMN ... TYPE: no-op under SQLite's
-            # dynamic typing (stored values are untouched; the declared
-            # type in sqlite_master is preserved as written). Documented
-            # in docs/unity-catalog-pgwire.md; pushdown later would be a
-            # table-rebuild migration.
-            return Result(tag="ALTER TABLE", keyword=keyword)
+        # pgjdbc / Unity Catalog metadata and lock shapes that SQLite
+        # cannot execute are answered in the ephemeral process from the
+        # same database (docs/unity-catalog-pgwire.md, phase 2).
+        from . import jdbcmeta
+        kind = jdbcmeta.match(stmt)
+        if kind is not None:
+            holder = state if state is not None else conn
+            catalog = state.wire_name if state is not None else ""
+            cols, rows, oids = jdbcmeta.answer(
+                kind, conn, stmt, params or [], catalog, holder)
+            return Result(columns=cols, rows=rows, col_oids=oids,
+                          tag=f"SELECT {len(rows)}", keyword="SELECT")
+        if keyword == "ALTER":
+            # ALTER COLUMN TYPE / ADD CONSTRAINT / DROP CONSTRAINT:
+            # emulated by a table rebuild (serve/altersql.py).
+            from . import altersql
+            if altersql.try_alter(conn, stmt):
+                return Result(tag="ALTER TABLE", keyword=keyword)
         if state is not None:
             self._prepare_catalog(conn, stmt, state)
         rewritten = rewrite_sql(stmt)

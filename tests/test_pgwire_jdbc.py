@@ -6,7 +6,8 @@ Unity Catalog OSS evaluation verified as gaps through real pgjdbc
 
 - multi-word GUC parsing (SHOW TRANSACTION ISOLATION LEVEL and
   friends; benign SET/RESET no-ops; SET SESSION CHARACTERISTICS)
-- ALTER TABLE ... ALTER COLUMN ... TYPE accepted as a no-op
+- ALTER TABLE ... ALTER COLUMN ... TYPE emulated by a table rebuild
+  (serve/altersql.py; declared type updated, rows and indexes kept)
 - ILIKE rewritten to lower() LIKE lower()
 - FOR UPDATE / FOR SHARE locking clauses stripped
 - timestamp/timestamptz codec (int64 µs since Unix epoch storage,
@@ -166,9 +167,9 @@ def test_set_benign_gucs_and_tx_characteristics(served):
         client.close()
 
 
-# -- wire: ALTER COLUMN TYPE no-op --------------------------------------------------
+# -- wire: ALTER COLUMN TYPE rebuild ---------------------------------------------
 
-def test_alter_column_type_noop(served):
+def test_alter_column_type_rebuild(served):
     _c, port, _snap = served
     client = PGClient(port)
     try:
