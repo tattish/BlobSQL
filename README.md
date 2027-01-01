@@ -273,7 +273,8 @@ protocols, explicit transactions, COPY IN/OUT (text + binary), and a
 pg_catalog/information_schema emulation subset; declared-type-driven
 result column OIDs with a special-type codec framework (uuid stored as
 blob16, scalar json/jsonb with validated text params and the jsonb binary
-format, and PostgreSQL array types end to end — text and binary wire
+format, timestamp/timestamptz stored as int64 microseconds, and
+PostgreSQL array types end to end — text and binary wire
 formats, subscripts, ANY/ALL, unnest, ARRAY[] literals, @>/<@/&& and 17
 array functions); per-request write
 consistency via the `synchronous_commit` GUC (`SET`/`SET LOCAL`/`SHOW`/

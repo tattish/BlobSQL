@@ -16,8 +16,10 @@ those on the way out.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
+import struct
 from dataclasses import dataclass
 from typing import Callable
 
@@ -27,6 +29,8 @@ from . import (InvalidBinaryRepresentation, InvalidTextRepresentation,
 OID_UUID = 2950
 OID_JSON = 114
 OID_JSONB = 3802
+OID_TIMESTAMP = 1114
+OID_TIMESTAMPTZ = 1184
 
 
 @dataclass(frozen=True)
@@ -175,3 +179,127 @@ JSONB_CODEC = Codec(decode_param=_jsonb_decode_param,
 
 SPECIAL_CODECS[OID_JSON] = JSON_CODEC
 SPECIAL_CODECS[OID_JSONB] = JSONB_CODEC
+
+
+# -- timestamp / timestamptz (storage: int64 µs since Unix epoch, UTC) ------
+#
+# Creative storage mapping (docs/unity-catalog-pgwire.md architectural
+# rule): the storage form is a plain SQLite INTEGER of microseconds
+# since 1970-01-01T00:00:00Z, so ordering and range comparisons are
+# native numeric comparisons. The wire binary form is PostgreSQL's
+# int64 microseconds since 2000-01-01T00:00:00Z (big-endian); the
+# codec translates between the two epochs. Text form is PostgreSQL's
+# "YYYY-MM-DD HH:MM:SS[.ffffff][+HH[:MM]]".
+#
+# timestamp (without time zone) values are read and written as UTC -
+# PostgreSQL would apply the session TimeZone; blobsql fixes UTC
+# (documented simplification). Result values may arrive leniently
+# (SQL string literals store as TEXT); the codecs normalize those on
+# the way out, like the uuid codec.
+
+_PG_EPOCH_OFFSET_US = 946684800000000  # 2000-01-01T00:00:00Z in Unix µs
+_UNIX_EPOCH = dt.datetime(1970, 1, 1)
+
+_TS_RE = re.compile(
+    r"^\s*(\d{4}-\d{2}-\d{2})"
+    r"(?:[T ](\d{2}:\d{2}(?::\d{2})?(?:\.\d{1,6})?))?"
+    r"\s*([+-]\d{2}(?::?\d{2})?(?::?\d{2})?|Z)?\s*$", re.I)
+
+
+def _norm_tz_offset(offset: str | None) -> str:
+    """Normalize a trailing offset to ±HH:MM[:SS] for fromisoformat."""
+    if not offset:
+        return ""
+    if offset.upper() == "Z":
+        return "+00:00"
+    sign, body = offset[0], offset[1:].replace(":", "")
+    if len(body) == 2:
+        body += "00"
+    if len(body) == 4:
+        body = body[:2] + ":" + body[2:]
+    elif len(body) == 6:
+        body = body[:2] + ":" + body[2:4] + ":" + body[4:]
+    return sign + body
+
+
+def parse_timestamp_us(value) -> int:
+    """Normalize a timestamp to the storage form: int64 microseconds
+    since the Unix epoch (UTC).
+
+    Accepts int (already storage form), str (PostgreSQL/ISO text with
+    optional time and offset; naive values are read as UTC) and 8-byte
+    blobs (big-endian storage form). Raises InvalidTextRepresentation
+    (22P02) / InvalidBinaryRepresentation (22P03) on anything else.
+    """
+    if isinstance(value, bool):
+        raise InvalidTextRepresentation(
+            f"invalid input syntax for type timestamp: {value!r}")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        raw = bytes(value)
+        if len(raw) != 8:
+            raise InvalidBinaryRepresentation(
+                f"invalid binary representation for type timestamp: "
+                f"{len(raw)} bytes (expected 8)")
+        return struct.unpack("!q", raw)[0]
+    s = str(value).strip()
+    m = _TS_RE.match(s)
+    if not m:
+        raise InvalidTextRepresentation(
+            f'invalid input syntax for type timestamp: "{value}"')
+    date, time, offset = m.groups()
+    iso = f"{date}T{time or '00:00:00'}{_norm_tz_offset(offset)}"
+    try:
+        parsed = dt.datetime.fromisoformat(iso)
+    except ValueError:
+        raise InvalidTextRepresentation(
+            f'invalid input syntax for type timestamp: "{value}"'
+        ) from None
+    if parsed.tzinfo is not None:
+        parsed = parsed.astimezone(dt.timezone.utc).replace(tzinfo=None)
+    delta = parsed - _UNIX_EPOCH
+    return (delta.days * 86400 + delta.seconds) * 1000000 \
+        + delta.microseconds
+
+
+def format_timestamp_us(us: int, with_tz: bool) -> str:
+    """Storage form -> PostgreSQL text form (UTC; '+00' suffix for
+    timestamptz)."""
+    moment = _UNIX_EPOCH + dt.timedelta(microseconds=us)
+    text = moment.strftime("%Y-%m-%d %H:%M:%S")
+    if moment.microsecond:
+        text += f".{moment.microsecond:06d}".rstrip("0")
+    return text + ("+00" if with_tz else "")
+
+
+def _make_timestamp_codec(with_tz: bool) -> Codec:
+    typename = "timestamptz" if with_tz else "timestamp"
+
+    def decode_param(raw: bytes, fmt: int) -> int:
+        if fmt == 0:  # text
+            return parse_timestamp_us(raw.decode("utf-8", "replace"))
+        # binary: PostgreSQL int64 µs since 2000-01-01, big-endian
+        if len(raw) != 8:
+            raise InvalidBinaryRepresentation(
+                f"invalid binary representation for type {typename}: "
+                f"{len(raw)} bytes (expected 8)")
+        return struct.unpack("!q", raw)[0] - _PG_EPOCH_OFFSET_US
+
+    def encode_text(value) -> bytes:
+        return format_timestamp_us(
+            parse_timestamp_us(value), with_tz).encode("ascii")
+
+    def encode_binary(value) -> bytes:
+        return struct.pack(
+            "!q", parse_timestamp_us(value) + _PG_EPOCH_OFFSET_US)
+
+    return Codec(decode_param=decode_param, encode_text=encode_text,
+                 encode_binary=encode_binary)
+
+
+TIMESTAMP_CODEC = _make_timestamp_codec(with_tz=False)
+TIMESTAMPTZ_CODEC = _make_timestamp_codec(with_tz=True)
+
+SPECIAL_CODECS[OID_TIMESTAMP] = TIMESTAMP_CODEC
+SPECIAL_CODECS[OID_TIMESTAMPTZ] = TIMESTAMPTZ_CODEC

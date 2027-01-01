@@ -253,24 +253,28 @@ def test_bool_column_wire_encoding(typed_served):
         client.close()
 
 
-def test_timestamp_decl_falls_back_to_inference(typed_served):
-    """date/timestamp declarations are not wire-safe yet: result OIDs fall
-    back to value inference (legacy behavior) until their codecs land,
-    while the catalog still reports the declared type."""
+def test_timestamp_decl_uses_codec(typed_served):
+    """timestamp declarations are wire-safe since their codec landed:
+    the declared OID 1114 is emitted and values encode through the
+    codec (lenient TEXT storage normalizes on the way out). date still
+    falls back to value inference (no codec yet)."""
     _c, port = typed_served
     client = PGClient(port)
     try:
         client.query("CREATE TABLE events (id INTEGER PRIMARY KEY, "
-                     "happened TIMESTAMP)")
-        client.query("INSERT INTO events (happened) VALUES "
-                     "('2026-01-15 10:30:00')")
+                     "happened TIMESTAMP, on_date DATE)")
+        client.query("INSERT INTO events (happened, on_date) VALUES "
+                     "('2026-01-15 10:30:00', '2026-01-15')")
         cols, rows, _t = client.query("SELECT happened FROM events")
-        assert [oid for _n, oid in cols] == [OID_TEXT]  # not 1114
+        assert [oid for _n, oid in cols] == [1114]
         assert rows == [[b"2026-01-15 10:30:00"]]
         cols, rows, _t = client.query("SELECT happened FROM events WHERE 0")
-        assert [oid for _n, oid in cols] == [OID_TEXT]
+        assert [oid for _n, oid in cols] == [1114]
         assert rows == []
-        # the catalog still reports the declared type
+        # date still falls back to value inference
+        cols, rows, _t = client.query("SELECT on_date FROM events")
+        assert [oid for _n, oid in cols] == [OID_TEXT]
+        # the catalog still reports the declared types
         cols, rows, _t = client.query(
             "SELECT data_type FROM information_schema.columns "
             "WHERE table_name = 'events' AND column_name = 'happened'")

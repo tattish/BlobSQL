@@ -365,16 +365,18 @@ def _resolve_oids(columns: list[str], rows: list[tuple],
 _COPY_BINARY_SIGNATURE = b"PGCOPY\n\xff\r\n\x00"
 
 # OIDs whose binary wire decoding is well-defined here (decode_param with
-# fmt=1 + the codecs registry). date/timestamp/timestamptz are excluded:
-# their real binary form (int32 days / int64 microseconds) is not what
-# decode_param produces, and silently misdecoding them would corrupt data.
-# numeric (complex binary form) likewise. jsonb joins via its codec
-# (version byte + UTF-8 JSON text); json (OID 114) has no binary format
-# in PostgreSQL either and is refused by its codec.
+# fmt=1 + the codecs registry). date is excluded: its real binary form
+# (int32 days) has no codec yet, and silently misdecoding it would
+# corrupt data. numeric (complex binary form) likewise. timestamp/
+# timestamptz join via their codecs (int64 µs since 2000-01-01,
+# translated to the int64-µs-since-1970 storage form). jsonb joins via
+# its codec (version byte + UTF-8 JSON text); json (OID 114) has no
+# binary format in PostgreSQL either and is refused by its codec.
 # Array OIDs join from serve/arrays.py (binary format implemented there).
 _BINARY_COPY_OIDS = frozenset({
     OID_BOOL, OID_BYTEA, OID_INT2, OID_INT4, OID_INT8, OID_TEXT,
     OID_FLOAT4, OID_FLOAT8, OID_VARCHAR, OID_UUID, OID_JSONB,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ,
 }) | frozenset(ARRAY_OID_TO_ELEM)
 
 
@@ -832,7 +834,8 @@ class PGHandler:
     def _send_description(self, stmt: dict, params: list) -> None:
         """RowDescription (or NoData) for a Describe, by executing reads."""
         sql = stmt["sql"]
-        if first_keyword(sql) not in ("SELECT", "WITH", "EXPLAIN", "VALUES"):
+        if first_keyword(sql) not in ("SELECT", "WITH", "EXPLAIN", "VALUES",
+                                      "SHOW"):
             self._send(b"n")  # NoData
             return
         try:

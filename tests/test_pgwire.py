@@ -650,16 +650,17 @@ def test_copy_binary_bad_signature(served):
 
 
 def test_copy_binary_unsupported_type(served):
-    """date/timestamp columns have no well-defined binary decode here;
-    refuse loudly instead of silently misdecoding."""
+    """date columns have no well-defined binary decode here (no codec
+    yet); refuse loudly instead of silently misdecoding. timestamp/
+    timestamptz are supported via their codecs (test_pgwire_jdbc.py)."""
     _c, port, _snap = served
     client = PGClient(port)
     try:
-        client.query("CREATE TABLE cb5 (ts TIMESTAMP)")
-        payload = _binary_copy_payload([(0,)])  # int64 microseconds
+        client.query("CREATE TABLE cb5 (d DATE)")
+        payload = _binary_copy_payload([(0,)])  # int32 days
         with pytest.raises(PgError) as err:
             client.copy_simple(
-                "COPY cb5 (ts) FROM STDIN (FORMAT BINARY)", payload)
+                "COPY cb5 (d) FROM STDIN (FORMAT BINARY)", payload)
         assert err.value.code == "0A000"
         assert "binary COPY" in err.value.message
     finally:

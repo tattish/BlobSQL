@@ -7,8 +7,9 @@ acceptance criterion. This document records the evaluation (with
 verified probe results), the architectural rule that shapes the
 implementation, the per-gap strategies, and the phased plan.
 
-Status: **evaluation done, implementation not started.** Phase 1
-(small pgwire fixes) is the next slice.
+Status: **phase 1 done** (parsing fixes + timestamp codec, verified
+through real pgjdbc 42.7.4); phase 2 (real UC server spike) is next.
+Phase 0 (evaluation) and phase 1 records are below.
 
 ## What UC OSS requires (verified from its repository, main branch)
 
@@ -53,17 +54,17 @@ the summaries below are the load-bearing facts.
   comparisons, `setReadOnly`.
 - `setString` / `setCharacterStream` on UC's `oid` columns.
 
-**Verified gaps** (each has a strategy below):
+**Verified gaps** (status after phase 1):
 
-| # | Gap | Evidence |
-|---|---|---|
-| 1 | `SHOW TRANSACTION ISOLATION LEVEL` fails: blobsql misparses the multi-word GUC name (`unrecognized configuration parameter ""`) | pgjdbc `getTransactionIsolation()` |
-| 2 | UC V2 migration `ALTER TABLE ... ALTER COLUMN ... TYPE text` | SQLite syntax error near `TYPE` |
-| 3 | `ilike` operator | SQLite syntax error |
-| 4 | `SELECT ... FOR UPDATE` | SQLite syntax error |
-| 5 | JDBC `DatabaseMetaData.getTables()/getColumns()` | pgjdbc sends heavy pg_catalog SQL: `~` regex operator, `pg_catalog.pg_get_expr`, window functions, joins over `pg_namespace`/`pg_class`/`pg_attribute`/`pg_type` |
-| 6 | Large objects via `setClob`/`setBlob` on UC's four `oid` columns (`view_definition`, `type_text`, `credential`, `routine_definition`) | pgjdbc resolves `lo_*` function OIDs through `pg_catalog.pg_proc` (absent); `Connection.createClob()` is unimplemented in pgjdbc itself |
-| 7 | `rs.getClob()` / `getLong()` on `oid`-typed columns | pgjdbc parses values as long OIDs; `getString`/`getCharacterStream` are fine |
+| # | Gap | Evidence | Status |
+|---|---|---|---|
+| 1 | `SHOW TRANSACTION ISOLATION LEVEL` failed: blobsql misparsed the multi-word GUC name | pgjdbc `getTransactionIsolation()` | **fixed** — multi-word GUC parsing + fixed-answer table; verified `isolation=2 (read committed)` through pgjdbc |
+| 2 | UC V2 migration `ALTER TABLE ... ALTER COLUMN ... TYPE text` | SQLite syntax error near `TYPE` | **fixed** — intercepted as a documented no-op in `_run_one`; verified through pgjdbc |
+| 3 | `ilike` operator | SQLite syntax error | **fixed** — rewritten to `lower(a) LIKE lower(b)`; verified through pgjdbc |
+| 4 | `SELECT ... FOR UPDATE` | SQLite syntax error | **fixed** — clause stripped (lease provides the semantic in Phase-1 mode); verified through pgjdbc |
+| 5 | JDBC `DatabaseMetaData.getTables()/getColumns()` | pgjdbc sends heavy pg_catalog SQL: `~` regex operator, `pg_catalog.pg_get_expr`, window functions, joins over `pg_namespace`/`pg_class`/`pg_attribute`/`pg_type` | open — phase 2/3 (only needed on the Hibernate auto-DDL path) |
+| 6 | Large objects via `setClob`/`setBlob` on UC's four `oid` columns (`view_definition`, `type_text`, `credential`, `routine_definition`) | pgjdbc resolves `lo_*` function OIDs through `pg_catalog.pg_proc` (absent); `Connection.createClob()` is unimplemented in pgjdbc itself | open — phase 2 decides (stream binding works today) |
+| 7 | `rs.getClob()` / `getLong()` on `oid`-typed columns | pgjdbc parses values as long OIDs; `getString`/`getCharacterStream` are fine | open — narrow; phase 2 decides |
 
 ## Architectural rule: ephemeral-process emulation (decision)
 
@@ -160,6 +161,43 @@ first step, never the stated end state.
    where pgjdbc demands binary, implement `encode_binary` per codec
    (the framework exists). Verify, don't pre-build.
 
+## Phase 1 as implemented
+
+Landed in `serve/__init__.py` (GUC handling, SQL rewriter, `_run_one`
+intercept, `describe`), `serve/codecs.py` (timestamp codecs) and
+`serve/pgwire.py` (Describe gate, binary COPY OIDs), tested by
+`tests/test_pgwire_jdbc.py` (14 tests) plus a dev-only pgjdbc 42.7.4
+re-run (all phase-1 scenarios green; gaps 5-7 confirmed still open,
+as scoped).
+
+- **GUC parsing**: multi-word names normalized (`SHOW TRANSACTION
+  ISOLATION LEVEL` etc.); fixed-answer table for untracked GUCs
+  (isolation, timezone, server_version, standard_conforming_strings,
+  client_encoding, search_path); benign SET/RESET accepted as
+  documented no-ops (application_name, extra_float_digits, search_path,
+  timezone, client_encoding, standard_conforming_strings) while timeout
+  GUCs stay refused; `SET SESSION CHARACTERISTICS AS TRANSACTION ...`
+  accepted (always read committed). `SHOW` now also answers Describe
+  with a RowDescription (text column) — JDBC clients rely on it.
+- **ALTER COLUMN TYPE**: intercepted in `_run_one` as a no-op returning
+  the `ALTER TABLE` tag; stored values and the sqlite_master declared
+  type are untouched.
+- **ILIKE**: rewritten to `lower(a) LIKE lower(b)` in `rewrite_sql`
+  (simple operands; complex ones fail loudly rather than misrewriting).
+- **FOR UPDATE/SHARE** (incl. `NOWAIT`, `NO KEY UPDATE`, `KEY SHARE`):
+  stripped to end of statement in `rewrite_sql`.
+- **Timestamp codec** (`codecs.py`): storage is int64 microseconds
+  since the Unix epoch (UTC) — plain SQLite INTEGER, so ordering and
+  range comparisons are native numeric comparisons. Wire binary is
+  PostgreSQL's int64 µs since 2000-01-01 (epoch translation in the
+  codec); text is PostgreSQL's format with lenient parsing (ISO shapes,
+  `Z`, ±HH[:MM] offsets, date-only). `timestamp` values are read/written
+  as UTC (documented simplification vs the session TimeZone). Lenient
+  TEXT storage (SQL literals) normalizes on the way out, like uuid.
+  Declared OIDs 1114/1184 are now wire-safe (emitted for timestamp
+  columns; date 1082 still falls back to value inference), and binary
+  COPY supports timestamp/timestamptz columns.
+
 ## Deployment shape (decision)
 
 - **Schema:** Flyway-owned (`bin/uc-migrate` against the blobsql
@@ -177,13 +215,13 @@ first step, never the stated end state.
 
 ## Phased plan
 
-| Phase | Scope | Exit criteria |
-|---|---|---|
-| 0 — evaluation | **done** (this document): real pgjdbc probes, UC migration SQL executed, gap list verified | gap list + strategies agreed |
-| 1 — small fixes | gaps 1-4 (GUC parsing, ALTER COLUMN TYPE rewrite, ilike rewrite, FOR UPDATE strip) + timestamp codec; regression tests replicating the pgjdbc probes (pgjdbc as dev-only WSL dependency, same pattern as pymongo/psycopg) | probe scenarios pass as repo tests |
-| 2 — real server spike | run the unmodified UC server against a `fs://` blobsql backend; capture startup/runtime SQL (Hibernate LOB binder choice, Casbin DDL, HikariCP behavior, migrate runner); fix iteratively per the architectural rule | UC server starts, schema migrates, basic catalog operations (create catalog/schema/table, list) work through the REST API |
-| 3 — emulation depth | whatever phase 2 proves necessary: LO function surface, catalog/metadata completion, Casbin fixes — each as Python-side emulation with pushdown noted | UC integration suite (`dev/run-tests.py`) passes against blobsql |
-| 4 — durability proof | kill -9 the server mid-workload; restart; UC sees consistent state reconstructed from the object store | ephemerality preserved under the emulation rule |
+| Phase | Scope | Exit criteria | Status |
+|---|---|---|---|
+| 0 — evaluation | real pgjdbc probes, UC migration SQL executed, gap list verified | gap list + strategies agreed | **done** (this document) |
+| 1 — small fixes | gaps 1-4 (GUC parsing, ALTER COLUMN TYPE no-op, ilike rewrite, FOR UPDATE strip) + timestamp/timestamptz codec; regression tests replicating the pgjdbc probes | probe scenarios pass as repo tests AND through real pgjdbc | **done** (tests/test_pgwire_jdbc.py, 14 tests; pgjdbc re-run: isolation=read committed, V1 27/27 + V2 OK, ilike OK, FOR UPDATE OK, timestamp roundtrip exact) |
+| 2 — real server spike | run the unmodified UC server against a `fs://` blobsql backend; capture startup/runtime SQL (Hibernate LOB binder choice, Casbin DDL, HikariCP behavior, migrate runner); fix iteratively per the architectural rule | UC server starts, schema migrates, basic catalog operations (create catalog/schema/table, list) work through the REST API | next |
+| 3 — emulation depth | whatever phase 2 proves necessary: LO function surface, catalog/metadata completion, Casbin fixes — each as Python-side emulation with pushdown noted | UC integration suite (`dev/run-tests.py`) passes against blobsql | open |
+| 4 — durability proof | kill -9 the server mid-workload; restart; UC sees consistent state reconstructed from the object store | ephemerality preserved under the emulation rule | open |
 
 ## Risks
 

@@ -343,6 +343,19 @@ Legacy modes are kept for tools integration; SCRAM-SHA-256 is the real mode.
 - `expr::type` cast syntax rewritten to `CAST(expr AS type)`.
 - Column aliases colliding with SQLite reserved words quoted
   (e.g. DuckDB emits `AS notnull`).
+- `a ILIKE b` rewritten to `lower(a) LIKE lower(b)` (simple operands;
+  complex ones fail loudly rather than misrewriting).
+- `FOR UPDATE`/`FOR SHARE` locking clauses (incl. `NOWAIT`,
+  `NO KEY UPDATE`, `KEY SHARE`) stripped — SQLite has no row locks; in
+  Phase-1 lease mode the store-side write lease already serializes
+  writers (see docs/unity-catalog-pgwire.md).
+- `ALTER TABLE ... ALTER COLUMN ... TYPE` intercepted as a documented
+  no-op (SQLite's dynamic typing makes it vacuous for stored values).
+- GUC handling: multi-word names (`SHOW TRANSACTION ISOLATION LEVEL`);
+  fixed answers for untracked GUCs (isolation read committed, UTC,
+  server_version 16.0, ...); benign SET/RESET accepted as no-ops;
+  `SET SESSION CHARACTERISTICS AS TRANSACTION ...` accepted. `SHOW`
+  answers Describe with a RowDescription (JDBC clients rely on it).
 
 **Scalar functions**: `version()`, `current_database()`,
 `current_setting(name)` (timezone, server_version,
@@ -358,16 +371,25 @@ qualified names), with value inference (first non-NULL value) as the
 fallback for expressions, joins, subqueries and CTEs. Empty result sets
 and NULL-first rows therefore report the declared type instead of text.
 Declared OIDs are gated to **wire-safe types** — those the frontend can
-encode correctly (bool, int, float, text, bytea, numeric, uuid);
-`date`/`timestamp`/`timestamptz` declarations fall back to value
-inference until their own codecs land, so an OID is never emitted for a
-stored format we do not control. Binary parameter decoding supports
-bool/int2/int4/int8/float4/float8/bytea/string OIDs.
+encode correctly (bool, int, float, text, bytea, numeric, uuid,
+timestamp/timestamptz, json/jsonb, arrays); `date` declarations still
+fall back to value inference until their own codec lands, so an OID is
+never emitted for a stored format we do not control. Binary parameter
+decoding supports bool/int2/int4/int8/float4/float8/bytea/string OIDs
+plus everything with a codec (uuid, json/jsonb, timestamp/timestamptz,
+arrays).
 
 **Special-type codecs** (`src/blobsql/serve/codecs.py`, one codec per
 type, consulted on both the parameter and the result path before the
-inline scalar handling). First codec: **uuid** (OID 2950, storage
-**blob16** — a 16-byte BLOB):
+inline scalar handling). Codecs today: **uuid** (OID 2950, storage
+**blob16** — a 16-byte BLOB), **json/jsonb** (OIDs 114/3802, storage
+JSON text as given; jsonb binary = version byte + UTF-8 JSON text),
+**timestamp/timestamptz** (OIDs 1114/1184, storage **int64
+microseconds since the Unix epoch, UTC** — plain INTEGER, so ordering
+and range comparisons are native; wire binary is PostgreSQL's int64 µs
+since 2000-01-01, translated by the codec; `timestamp` values are
+read/written as UTC, a documented simplification vs the session
+TimeZone). The uuid codec in detail:
 
 - Bind parameters declared as uuid decode from text (hyphenated, plain
   32-hex, `{braced}`, `urn:uuid:`-prefixed, any case) or binary (exactly
@@ -383,12 +405,14 @@ inline scalar handling). First codec: **uuid** (OID 2950, storage
   (SQLite applies no conversion on literal insert). The read path
   normalizes them, but they do not compare equal to blob16 values in
   WHERE clauses — write uuid values through bind parameters (what
-  drivers do).
-- Agreed direction for the next codecs (not yet implemented): `numeric`
-  accepts the full pgwire range on the wire but maps to SQLite's
-  representable range (int64/float64), with a warning at table creation
-  that precision is bounded; each further special type (timestamps,
-  jsonb, ...) gets its own codec module entry.
+  drivers do). Timestamp codecs share the pattern: literal-written
+  TEXT normalizes on read, but compares as TEXT against int64-µs
+  values in WHERE clauses.
+- **Agreed direction for further codecs**: `numeric` accepts the full
+  pgwire range on the wire but maps to SQLite's representable range
+  (int64/float64), with a warning at table creation that precision is
+  bounded; `date` (int32 days) is the next candidate; each further
+  special type gets its own codec module entry.
 
 **Error mapping** (SQLSTATE): unique violation `23505`, foreign key `23503`,
 not-null `23502`, undefined table `42P01`, undefined column `42703`,
@@ -415,9 +439,11 @@ feature not supported `0A000`.
 
 - `RETURNING` (rejected at Parse with `0A000`), binary result formats,
   writable CTEs (`WITH ... INSERT/UPDATE/DELETE`).
-- Type codecs beyond uuid (timestamps, jsonb, numeric, ...) are individual
-  future items; result-column OIDs for unresolvable statement shapes
-  (expressions, joins, CTEs) still rely on value inference.
+- Type codecs beyond uuid/json/jsonb/timestamp/timestamptz/arrays
+  (date, numeric, ...) are individual future items; result-column OIDs
+  for unresolvable statement shapes (expressions, joins, CTEs) still
+  rely on value inference — a timestamp column in a join reports its
+  inferred OID, not 1114.
 - Multi-schema: only `public` exists; schema-qualified names beyond it are
   rejected. The schema→database mapping option is deferred.
 - No admin SQL surface: instance/branch lifecycle goes through the blobsql

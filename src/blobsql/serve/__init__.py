@@ -203,11 +203,43 @@ def first_keyword(sql: str) -> str:
 #                       already a manifest CAS, so this maps to "strong".
 _SYNCHRONOUS_COMMIT_VALUES = {"off", "local", "on", "remote_write",
                               "remote_apply"}
+# GUC names are matched multi-word ("TRANSACTION ISOLATION LEVEL"), with
+# internal whitespace normalized and case folded.
 _SET_GUC_RE = re.compile(
-    r"^\s*SET\s+(?:(SESSION|LOCAL)\s+)?(\w+)\s*(?:=|TO)\s*(.+?)\s*;?\s*$",
+    r"^\s*SET\s+(?:(SESSION|LOCAL)\s+)?(.+?)\s*(?:=|TO)\s*(.+?)\s*;?\s*$",
     re.I | re.S)
-_SHOW_GUC_RE = re.compile(r"^\s*SHOW\s+(\w+)\s*;?\s*$", re.I | re.S)
-_RESET_GUC_RE = re.compile(r"^\s*RESET\s+(\w+)\s*;?\s*$", re.I | re.S)
+_SHOW_GUC_RE = re.compile(r"^\s*SHOW\s+(.+?)\s*;?\s*$", re.I | re.S)
+_RESET_GUC_RE = re.compile(r"^\s*RESET\s+(.+?)\s*;?\s*$", re.I | re.S)
+# pgjdbc's setTransactionIsolation issues this shape; blobsql is always
+# read committed, so it is accepted as a no-op.
+_SET_TX_CHAR_RE = re.compile(
+    r"^\s*SET\s+(?:SESSION\s+)?CHARACTERISTICS\s+AS\s+TRANSACTION\b",
+    re.I | re.S)
+
+# SHOW answers for GUCs blobsql does not track but JDBC clients read.
+# synchronous_commit is handled separately (it drives write consistency).
+_SHOW_FIXED_GUCS = {
+    "transaction isolation level": "read committed",
+    "transaction_isolation": "read committed",
+    "time zone": "UTC",
+    "timezone": "UTC",
+    "server_version": "16.0",
+    "standard_conforming_strings": "on",
+    "client_encoding": "UTF8",
+    "search_path": "public",
+}
+
+# SET/RESET accepted as documented no-ops: benign session GUCs that
+# JDBC pools set defensively. Timeout GUCs are deliberately NOT here -
+# silently not enforcing a timeout would mislead, so they stay refused.
+_SET_IGNORED_GUCS = {"application_name", "extra_float_digits",
+                     "search_path", "time zone", "timezone",
+                     "client_encoding", "standard_conforming_strings"}
+
+
+def _guc_name(raw: str) -> str:
+    """Normalize a GUC name: collapse whitespace, lowercase."""
+    return " ".join(raw.split()).lower()
 
 
 def _guc_to_consistency(value: str, wal: bool) -> str:
@@ -460,11 +492,10 @@ def _decl_to_oid(decl: str | None) -> int | None:
             oid = Backend._TYPENAME_OID.get(name)
             # Wire-safe gate: only emit declared OIDs the pgwire frontend
             # can encode correctly (pgwire.py _encode_value +
-            # codecs.py / arrays.py). date/timestamp/timestamptz fall
-            # back to value inference until their own codecs land -
-            # emitting e.g. OID 1114 for a column whose stored format
-            # we do not control would break clients. Keep in sync with
-            # the frontend.
+            # codecs.py / arrays.py). date falls back to value
+            # inference until its own codec lands - emitting e.g. OID
+            # 1082 for a column whose stored format we do not control
+            # would break clients. Keep in sync with the frontend.
             if oid in _WIRE_SAFE_OIDS:
                 return oid
             return None
@@ -476,9 +507,12 @@ def _decl_to_oid(decl: str | None) -> int | None:
 # Array OIDs (serve/arrays.py, text format phase 1): bool[] 1000,
 # bytea[] 1001, int2[] 1005, int4[] 1007, text[] 1009, varchar[] 1015,
 # int8[] 1016, float4[] 1021, float8[] 1022, uuid[] 2951.
+# timestamp 1114 / timestamptz 1184 joined with their codecs
+# (serve/codecs.py, int64 µs storage). date 1082 still falls back to
+# value inference (no codec yet).
 _WIRE_SAFE_OIDS = frozenset({16, 17, 20, 25, 701, 1700, 2950,
                              1000, 1001, 1005, 1007, 1009, 1015, 1016,
-                             1021, 1022, 2951, 114, 3802})
+                             1021, 1022, 2951, 114, 3802, 1114, 1184})
 
 
 def _top_level_keyword_pos(sql: str, keyword: str) -> int:
@@ -628,7 +662,9 @@ def _current_setting(name) -> str | None:
         return None
     return {"timezone": "UTC", "server_version": "16.0",
             "standard_conforming_strings": "on",
-            "client_encoding": "UTF8"}.get(str(name).lower())
+            "client_encoding": "UTF8",
+            "transaction_isolation": "read committed",
+            "search_path": "public"}.get(str(name).lower())
 
 
 def _to_regclass(conn: sqlite3.Connection, name) -> str | None:
@@ -699,20 +735,57 @@ _CAST_RE = re.compile(
     r"((?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*"
     r"|\"[^\"]*\"|'[^']*')::([A-Za-z_][A-Za-z0-9_]*)")
 
+# ILIKE operand: parameter, string/quoted literal, (dotted) identifier or
+# a simple parenthesized expression. Complex operands are not rewritten
+# (they fail loudly in SQLite rather than producing wrong results).
+_ILIKE_OPERAND = (r"(?:\?\d*|'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\""
+                  r"|[A-Za-z_][\w$]*(?:\.[A-Za-z_][\w$]*)*|\([^()]*\))")
+_ILIKE_RE = re.compile(
+    r"(" + _ILIKE_OPERAND + r")\s+ILIKE\s+(" + _ILIKE_OPERAND + r")", re.I)
+
+
+def _ilike_repl(m: re.Match) -> str:
+    """a ILIKE b -> lower(a) LIKE lower(b) (PostgreSQL ILIKE semantics
+    for the common single-byte-alphabet case)."""
+    return f"lower({m.group(1)}) LIKE lower({m.group(2)})"
+
+# SELECT ... FOR UPDATE/SHARE locking clauses. SQLite has no row locks;
+# in Phase-1 lease mode the store-side write lease already serializes
+# writers, so the clause is stripped (documented in
+# docs/unity-catalog-pgwire.md). Stripped to end of statement.
+_FOR_LOCK_RE = re.compile(
+    r"\s+FOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b[^;]*$",
+    re.I | re.S)
+
+# ALTER TABLE ... ALTER [COLUMN] ... (SET DATA) TYPE ...: SQLite's
+# dynamic typing makes the type change semantically vacuous for stored
+# values, so the statement is intercepted as a no-op in _run_one (not
+# rewritten here). Pushdown later would be a table-rebuild migration.
+_ALTER_COLUMN_TYPE_RE = re.compile(
+    r"^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?"
+    r"(?:\"[^\"]+\"|[A-Za-z_][\w$]*)(?:\s*\.\s*(?:\"[^\"]+\"|[A-Za-z_][\w$]*))?"
+    r"\s+ALTER\s+(?:COLUMN\s+)?"
+    r"(?:\"[^\"]+\"|[A-Za-z_][\w$]*)"
+    r"\s+(?:SET\s+DATA\s+)?TYPE\b", re.I | re.S)
+
 
 def rewrite_sql(sql: str) -> str:
     """Translate PostgreSQL-isms in client SQL to SQLite-executable SQL.
 
-    Strips the "public" schema qualifier, rewrites :: casts, and quotes
-    aliases that collide with SQLite reserved words. Applied to every
-    statement before execution; known limitations: rewrites inside string
-    literals are not excluded. The array SQL surface (subscripts, ANY/ALL,
-    unnest, ARRAY[] literals, @>/<@/&&) is a separate quote-aware pass
-    appended here (serve/arraysql.py; DDL excluded there).
+    Strips the "public" schema qualifier, rewrites :: casts, quotes
+    aliases that collide with SQLite reserved words, rewrites ILIKE to
+    lower() LIKE lower(), and strips FOR UPDATE/SHARE locking clauses.
+    Applied to every statement before execution; known limitations:
+    rewrites inside string literals are not excluded. The array SQL
+    surface (subscripts, ANY/ALL, unnest, ARRAY[] literals, @>/<@/&&)
+    is a separate quote-aware pass appended here (serve/arraysql.py;
+    DDL excluded there).
     """
     sql = _PUBLIC_QUALIFIER_RE.sub("", sql)
     sql = _CAST_RE.sub(r"CAST(\1 AS \2)", sql)
     sql = rewrite_alias_keywords(sql)
+    sql = _ILIKE_RE.sub(_ilike_repl, sql)
+    sql = _FOR_LOCK_RE.sub("", sql)
     # Lazy import: arraysql imports this module (error classes,
     # first_keyword), so the import cannot live at module top.
     from .arraysql import rewrite_array_sql
@@ -1068,40 +1141,56 @@ class Backend:
 
     def _handle_guc(self, state: "ConnectionState", sql: str,
                     keyword: str) -> Result:
-        """SET / SHOW / RESET for the synchronous_commit GUC.
+        """SET / SHOW / RESET for GUCs.
 
-        Semantics follow PostgreSQL: bare SET inside a transaction behaves
-        like SET LOCAL (transaction-scoped); SET SESSION is session-wide;
-        SET LOCAL outside a transaction is a no-op (PG emits a warning).
-        The value is read at COMMIT time, so SET LOCAL inside a transaction
-        controls that transaction's commit consistency.
+        synchronous_commit follows PostgreSQL semantics: bare SET inside
+        a transaction behaves like SET LOCAL (transaction-scoped); SET
+        SESSION is session-wide; SET LOCAL outside a transaction is a
+        no-op (PG emits a warning). The value is read at COMMIT time, so
+        SET LOCAL inside a transaction controls that transaction's commit
+        consistency. Other GUCs are answered from a fixed table (SHOW) or
+        accepted as documented no-ops (SET/RESET of benign session GUCs);
+        unknown names are refused like PostgreSQL.
         """
         if keyword == "SHOW":
             m = _SHOW_GUC_RE.match(sql)
-            name = m.group(1) if m else ""
-            if name.lower() != "synchronous_commit":
-                raise InvalidParameterValue(
-                    f"unrecognized configuration parameter \"{name}\"")
-            return Result(columns=["synchronous_commit"],
-                          rows=[(self._guc_value(state),)],
-                          tag="SHOW", keyword=keyword)
+            name = _guc_name(m.group(1)) if m else ""
+            if name == "synchronous_commit":
+                return Result(columns=["synchronous_commit"],
+                              rows=[(self._guc_value(state),)],
+                              tag="SHOW", keyword=keyword)
+            if name in _SHOW_FIXED_GUCS:
+                return Result(columns=[name.replace(" ", "_")],
+                              rows=[(_SHOW_FIXED_GUCS[name],)],
+                              tag="SHOW", keyword=keyword)
+            raise InvalidParameterValue(
+                f"unrecognized configuration parameter \"{name}\"")
         if keyword == "RESET":
             m = _RESET_GUC_RE.match(sql)
-            name = m.group(1) if m else ""
-            if name.lower() != "synchronous_commit":
-                raise InvalidParameterValue(
-                    f"unrecognized configuration parameter \"{name}\"")
-            default = "remote_apply" if self.wal_sync else "on"
-            if state.in_tx:
-                state.tx_synchronous_commit = None
-            state.synchronous_commit = default
-            return Result(tag="RESET", keyword=keyword)
+            name = _guc_name(m.group(1)) if m else ""
+            if name == "synchronous_commit":
+                default = "remote_apply" if self.wal_sync else "on"
+                if state.in_tx:
+                    state.tx_synchronous_commit = None
+                state.synchronous_commit = default
+                return Result(tag="RESET", keyword=keyword)
+            if name in _SET_IGNORED_GUCS:
+                return Result(tag="RESET", keyword=keyword)
+            raise InvalidParameterValue(
+                f"unrecognized configuration parameter \"{name}\"")
+        if _SET_TX_CHAR_RE.match(sql):
+            # SET [SESSION] CHARACTERISTICS AS TRANSACTION ...: blobsql
+            # is always read committed; accepted as a no-op.
+            return Result(tag="SET", keyword=keyword)
         m = _SET_GUC_RE.match(sql)
         if not m:
             raise InvalidStatementSyntax(
                 "syntax error at or near \"SET\"")
-        scope, name, raw_value = m.groups()
-        if name.lower() != "synchronous_commit":
+        scope, raw_name, raw_value = m.groups()
+        name = _guc_name(raw_name)
+        if name in _SET_IGNORED_GUCS:
+            return Result(tag="SET", keyword=keyword)
+        if name != "synchronous_commit":
             raise InvalidParameterValue(
                 f"unrecognized configuration parameter \"{name}\"")
         value = raw_value.strip().strip("'").strip('"').lower()
@@ -1354,8 +1443,15 @@ class Backend:
         declared-type OIDs), or None for write-classified statements (the
         frontend answers NoData). Runs on the transaction's working copy
         when a transaction is open, so uncommitted writes are visible.
+        SHOW is described through the GUC handler (JDBC clients rely on
+        the RowDescription; its column is text).
         """
-        if first_keyword(sql) not in READ_KEYWORDS:
+        keyword = first_keyword(sql)
+        if keyword == "SHOW":
+            res = self._handle_guc(state, sql, "SHOW")
+            return (res.columns, res.rows,
+                    [25] * len(res.columns))  # 25 = text
+        if keyword not in READ_KEYWORDS:
             return None
         if state.in_tx:
             self._prepare_catalog(state.tx_conn, sql, state)
@@ -1893,6 +1989,14 @@ class Backend:
     def _run_one(self, conn: sqlite3.Connection, stmt: str, keyword: str,
                  params: list | None = None,
                  state: ConnectionState | None = None) -> Result:
+        if (keyword == "ALTER"
+                and _ALTER_COLUMN_TYPE_RE.match(_strip_leading_comments(stmt))):
+            # ALTER TABLE ... ALTER COLUMN ... TYPE: no-op under SQLite's
+            # dynamic typing (stored values are untouched; the declared
+            # type in sqlite_master is preserved as written). Documented
+            # in docs/unity-catalog-pgwire.md; pushdown later would be a
+            # table-rebuild migration.
+            return Result(tag="ALTER TABLE", keyword=keyword)
         if state is not None:
             self._prepare_catalog(conn, stmt, state)
         rewritten = rewrite_sql(stmt)
