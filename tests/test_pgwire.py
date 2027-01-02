@@ -841,6 +841,23 @@ def test_flyway_schema_empty_probe(served):
         client.close()
 
 
+def test_pg_settings_default_transaction_isolation(served):
+    """pgjdbc's getTransactionIsolation reads default_transaction_isolation
+    from pg_settings and raises client-side when the row is missing."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        cols, rows, _tag = client.query(
+            "SELECT setting FROM pg_catalog.pg_settings "
+            "WHERE name = 'default_transaction_isolation'")
+        assert decode_rows(cols, rows) == [["read committed"]]
+        cols, rows, _tag = client.query(
+            "SELECT setting FROM pg_settings WHERE name = 'server_version'")
+        assert decode_rows(cols, rows) == [["16.0"]]
+    finally:
+        client.close()
+
+
 # -- COPY TO STDOUT -----------------------------------------------------------------
 
 def test_copy_to_stdout_text(served):

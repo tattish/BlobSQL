@@ -335,6 +335,8 @@ GET_CATALOGS_SQL = (
     ("SELECT pg_advisory_unlock(123)", "advisory_unlock"),
     ("SELECT pg_try_advisory_xact_lock(123)", "advisory_xact_try"),
     ("SELECT pg_advisory_xact_lock(123)", "advisory_xact_lock"),
+    ("select string_agg(word, ',') from pg_catalog.pg_get_keywords() "
+     "where word <> ALL ('{a,abs,select}')", "hibernate_keywords"),
     ("SELECT 1", None),
     ("SELECT * FROM uc_tables", None),
     ("CREATE TABLE t (id integer)", None),
@@ -693,6 +695,17 @@ def test_session_locks_released_on_close():
                            "SELECT pg_try_advisory_lock(5)", [], "",
                            holder_b)[1] == [(True,)]
     jdbcmeta.release_session_locks(holder_b)
+
+
+def test_hibernate_keywords_answer():
+    """Hibernate's keyword query is answered with the literal's word list
+    as one comma-joined string_agg row."""
+    sql = ("select string_agg(word, ',') from pg_catalog.pg_get_keywords() "
+           "where word <> ALL ('{a,abs,select,\"null\"}')")
+    cols, rows, oids = jdbcmeta.answer("hibernate_keywords", None, sql,
+                                       [], "", object())
+    assert cols == ["string_agg"] and oids == [25]
+    assert rows == [("a,abs,select,\"null\"",)]
 
 
 # -- altersql: ALTER TABLE rebuild ------------------------------------------------------

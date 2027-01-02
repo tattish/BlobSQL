@@ -131,6 +131,10 @@ _MATCHERS: list[tuple[str, re.Pattern]] = [
     ("current_user_bare",
      re.compile(r"^\s*select\s+(current_user|session_user|user)\s*;?\s*$",
                 re.I)),
+    # Hibernate's dialect init loads the PostgreSQL keyword registry via
+    # pg_get_keywords() (a set-returning function) filtered by a hardcoded
+    # array literal - none of it executable in SQLite.
+    ("hibernate_keywords", re.compile(r"pg_get_keywords\s*\(", re.I)),
     ("advisory_try", re.compile(r"pg_try_advisory_lock\s*\(", re.I)),
     ("advisory_unlock", re.compile(r"pg_advisory_unlock\s*\(", re.I)),
     ("advisory_lock_from", re.compile(r"from\s+pg_advisory_lock\s*\(", re.I)),
@@ -547,6 +551,8 @@ def answer(kind: str, conn, sql: str, params: list, catalog: str, holder
         # Flyway's user probe; the holder is the wire ConnectionState.
         user = getattr(holder, "user", None) or "postgres"
         return (["current_user"], [(user,)], [25])
+    if kind == "hibernate_keywords":
+        return _answer_keywords(sql)
     model = _build_model(conn)
     if kind == "tables":
         return _answer_tables(model, sql, params, catalog)
@@ -605,6 +611,21 @@ def _answer_advisory(kind: str, sql: str, holder):
         return (["?column?"], [(True,)], [16])
     _LOCKS.lock(key, holder)
     return (["pg_advisory_lock"], [(None,)], [25])
+
+
+def _answer_keywords(sql: str):
+    """Hibernate's dialect init: `select string_agg(word, ',') from
+    pg_catalog.pg_get_keywords() where word <> ALL ('{...}')`.
+
+    PostgreSQL would return the pg_get_keywords() words NOT in the
+    literal; we answer with the literal's own word list instead - a
+    superset of the real result, so Hibernate's auto-quote registry only
+    grows (quoting a non-keyword identifier is harmless, missing a
+    keyword is not)."""
+    m = re.search(r"ALL\s*\(\s*'\s*\{(.*?)\}'\s*\)", sql, re.I | re.S)
+    words = [w.strip() for w in m.group(1).split(",")] if m else []
+    words = [w for w in words if w]
+    return (["string_agg"], [(",".join(words),)], [25])
 
 
 def _pat(patterns: dict, col: str) -> tuple[str, object] | None:

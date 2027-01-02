@@ -2054,10 +2054,21 @@ class Backend:
                      (state.user or "postgres",))
         conn.executemany(
             "INSERT INTO pg_catalog.pg_indexes VALUES (?, ?, ?)", index_rows)
-        # pgjdbc's getMaxIndexKeys reads max_index_keys from pg_settings.
+        # pgjdbc's getMaxIndexKeys reads max_index_keys from pg_settings;
+        # its getTransactionIsolation reads default_transaction_isolation
+        # and raises client-side when the row is missing. Mirror the SHOW
+        # GUCs so both query paths agree.
         conn.executemany(
             "INSERT INTO pg_catalog.pg_settings VALUES (?, ?)",
-            [("max_index_keys", "32")])
+            [("max_index_keys", "32"),
+             ("default_transaction_isolation", "read committed"),
+             ("transaction_isolation", "read committed"),
+             ("server_version", "16.0"),
+             ("server_version_num", "160000"),
+             ("client_encoding", "UTF8"),
+             ("standard_conforming_strings", "on"),
+             ("search_path", "public"),
+             ("TimeZone", "UTC")])
         # pg_description and pg_constraint stay empty (LEFT JOINed or
         # counted by clients; constraints are answered by serve/jdbcmeta.py).
         for view in self._UNQUALIFIED_VIEWS:
