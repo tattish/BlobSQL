@@ -1205,6 +1205,62 @@ def test_transaction_via_extended_protocol(served):
         client.close()
 
 
+def test_lazy_begin_overlapping_transactions(served):
+    """BEGIN takes no write lease: two connections can hold open
+    transactions at once (PostgreSQL semantics). The write lease is
+    taken at each connection's first write; reads before that see the
+    latest committed state (read committed)."""
+    _c, port, _snap = served
+    first, second = PGClient(port), PGClient(port)
+    try:
+        first.query("BEGIN")
+        second.query("BEGIN")  # previously blocked/failed on the lease
+        assert first.last_status == b"T" and second.last_status == b"T"
+        # A read inside a not-yet-written transaction sees the latest
+        # committed state, not a snapshot frozen at BEGIN.
+        second.query("INSERT INTO items (id, name) VALUES (10, 'ten')")
+        second.query("COMMIT")
+        cols, rows, _tag = first.query("SELECT name FROM items WHERE id = 10")
+        assert decode_rows(cols, rows) == [["ten"]]
+        # Read-your-writes once the first transaction writes.
+        first.query("INSERT INTO items (id, name) VALUES (11, 'eleven')")
+        cols, rows, _tag = first.query("SELECT name FROM items WHERE id = 11")
+        assert decode_rows(cols, rows) == [["eleven"]]
+        # ...while the other connection still cannot see them.
+        cols, rows, _tag = second.query("SELECT name FROM items WHERE id = 11")
+        assert decode_rows(cols, rows) == []
+        first.query("COMMIT")
+        second.query("ROLLBACK")  # no writes: plain no-op
+        cols, rows, _tag = second.query("SELECT name FROM items WHERE id = 11")
+        assert decode_rows(cols, rows) == [["eleven"]]
+    finally:
+        first.close()
+        second.close()
+
+
+def test_lazy_begin_commit_without_writes(served):
+    """COMMIT/ROLLBACK of a transaction that never wrote are no-ops."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("BEGIN")
+        cols, rows, _tag = client.query("SELECT count(*) FROM items")
+        assert decode_rows(cols, rows) == [[2]]
+        _c1, _r1, tag = client.query("COMMIT")
+        assert tag == "COMMIT" and client.last_status == b"I"
+        client.query("BEGIN")
+        _c2, _r2, tag = client.query("ROLLBACK")
+        assert tag == "ROLLBACK" and client.last_status == b"I"
+        # BEGIN inside an open transaction is still refused
+        client.query("BEGIN")
+        with pytest.raises(PgError) as err:
+            client.query("BEGIN")
+        assert err.value.code == "25001"
+        client.query("ROLLBACK")
+    finally:
+        client.close()
+
+
 # -- P3: SCRAM-SHA-256 auth ---------------------------------------------------------
 
 def test_scram_rfc7677_vector():

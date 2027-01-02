@@ -1036,6 +1036,12 @@ class ConnectionState:
         self.user = user
         self.tx: WriteSession | None = None
         self.tx_conn: sqlite3.Connection | None = None
+        # Logical transaction flag. BEGIN sets it without acquiring the
+        # write lease; the WriteSession (lease + working-copy snapshot)
+        # is deferred to the first write statement, as PostgreSQL's
+        # BEGIN takes no locks. Reads before the first write run on
+        # fresh reader snapshots (read committed).
+        self.tx_open = False
         self.tx_failed = False
         # synchronous_commit GUC: session default (derived from the
         # backend's wal_sync flag) plus a SET LOCAL override for the
@@ -1046,7 +1052,8 @@ class ConnectionState:
 
     @property
     def in_tx(self) -> bool:
-        return self.tx is not None
+        """Logical transaction state (BEGIN..COMMIT/ROLLBACK span)."""
+        return self.tx_open
 
     def status(self) -> bytes:
         """ReadyForQuery status byte: I idle, T in transaction, E failed."""
@@ -1290,14 +1297,32 @@ class Backend:
     # -- transactions ------------------------------------------------------------
 
     def begin_tx(self, state: ConnectionState) -> None:
-        if state.in_tx:
+        """Open a logical transaction without acquiring the write lease.
+
+        The WriteSession (lease + working-copy snapshot) is created by
+        _ensure_tx_session at the first write statement, so overlapping
+        transactions on different connections can coexist as in
+        PostgreSQL; concurrent writers serialize at their first write
+        (the loser waits up to lease_wait, then proceeds on a fresh
+        snapshot) instead of failing at BEGIN.
+        """
+        if state.tx_open:
             raise DuplicateTransaction(
                 "there is already a transaction in progress")
-        # WAL mode: no lease at BEGIN - the session snapshots the effective
-        # state (committed tip + pending WAL tail) and COMMIT appends one
-        # WAL entry optimistically. A concurrent writer between BEGIN and
-        # COMMIT makes the commit fail with WalSnapshotStale (SQLSTATE
-        # 40001); the client retries the whole transaction.
+        state.tx_open = True
+        state.tx_failed = False
+
+    def _ensure_tx_session(self, state: ConnectionState) -> None:
+        """Create the transaction's WriteSession on first use.
+
+        Non-WAL mode: acquires the write lease (waiting up to
+        lease_wait) and snapshots the current tip, so the transaction
+        writes against the latest committed state. WAL mode: snapshots
+        the effective state once; a concurrent commit before COMMIT
+        still surfaces as WalSnapshotStale (SQLSTATE 40001).
+        """
+        if state.tx is not None:
+            return
         session = WriteSession(state.container, state.db_name,
                                owner=state.user or None,
                                consistency=self._consistency_for(state),
@@ -1310,7 +1335,6 @@ class Backend:
         state.tx = session
         state.tx_conn = session.connect()
         self._prepare_conn(state.tx_conn, state.wire_name)
-        state.tx_failed = False
 
     def commit_tx(self, state: ConnectionState) -> str:
         """Commit the explicit transaction; returns the command tag.
@@ -1321,21 +1345,25 @@ class Backend:
         """
         if not state.in_tx:
             return "COMMIT"
-        session, conn = state.tx, state.tx_conn
         failed = state.tx_failed
         # read the GUC while in_tx still holds, so a SET LOCAL override
         # applies to this COMMIT (PostgreSQL reads the value at COMMIT time)
         consistency = self._consistency_for(state)
+        session, conn = state.tx, state.tx_conn
         state.tx = None
         state.tx_conn = None
+        state.tx_open = False
         state.tx_failed = False
+        state.tx_synchronous_commit = None
+        if session is None:
+            # no write ever happened: nothing to commit or roll back
+            return "ROLLBACK" if failed else "COMMIT"
         if failed:
             try:
                 conn.close()
             except Exception:
                 pass
             session.abort()
-            state.tx_synchronous_commit = None
             return "ROLLBACK"
         try:
             conn.commit()
@@ -1343,7 +1371,6 @@ class Backend:
             session.consistency = consistency
             session.commit()
             session.__exit__(None, None, None)
-            state.tx_synchronous_commit = None
             return "COMMIT"
         except Exception:
             try:
@@ -1351,7 +1378,6 @@ class Backend:
             except Exception:
                 pass
             session.abort()
-            state.tx_synchronous_commit = None
             raise
 
     def abort_tx(self, state: ConnectionState) -> str:
@@ -1361,8 +1387,11 @@ class Backend:
         session, conn = state.tx, state.tx_conn
         state.tx = None
         state.tx_conn = None
+        state.tx_open = False
         state.tx_failed = False
         state.tx_synchronous_commit = None
+        if session is None:
+            return "ROLLBACK"
         try:
             conn.close()
         except Exception:
@@ -1438,7 +1467,18 @@ class Backend:
             raise TransactionAborted(
                 "current transaction is aborted, commands ignored until "
                 "end of transaction block")
+        if state.tx is not None:
+            return [self._run_one(state.tx_conn, s, kw, state=state)
+                    for s, kw in zip(statements, keywords)]
         if state.in_tx:
+            # Lazy transaction without a write session yet: all-read
+            # batches run on a fresh reader snapshot; any write opens
+            # the session first (lease + snapshot), then the whole
+            # batch runs on the working copy.
+            if all(kw in READ_KEYWORDS for kw in keywords):
+                return self._execute_read(state, statements, keywords,
+                                          [None] * len(statements))
+            self._ensure_tx_session(state)
             return [self._run_one(state.tx_conn, s, kw, state=state)
                     for s, kw in zip(statements, keywords)]
         if all(kw in READ_KEYWORDS for kw in keywords):
@@ -1468,7 +1508,9 @@ class Backend:
         Returns (column names, sample rows for type inference,
         declared-type OIDs), or None for write-classified statements (the
         frontend answers NoData). Runs on the transaction's working copy
-        when a transaction is open, so uncommitted writes are visible.
+        when the transaction has opened its write session (uncommitted
+        writes are visible); a lazy transaction without writes yet is
+        described on a fresh reader snapshot.
         SHOW is described through the GUC handler (JDBC clients rely on
         the RowDescription; its column is text).
         """
@@ -1482,7 +1524,7 @@ class Backend:
         from . import jdbcmeta
         kind = jdbcmeta.match(sql)
         if kind is not None:
-            if state.in_tx:
+            if state.tx is not None:
                 return jdbcmeta.answer(kind, state.tx_conn, sql,
                                        params or [], state.wire_name, state)
             reader = Reader(state.container, state.db_name,
@@ -1496,7 +1538,7 @@ class Backend:
                 conn.close()
         if keyword not in READ_KEYWORDS:
             return None
-        if state.in_tx:
+        if state.tx is not None:
             self._prepare_catalog(state.tx_conn, sql, state)
             rewritten = rewrite_sql(sql)
             cur = state.tx_conn.execute(rewritten, params or ())
@@ -1564,7 +1606,7 @@ class Backend:
                 quote_ident(c)
             return cols
         quote_ident(table)
-        if state.in_tx:
+        if state.tx is not None:
             return self._table_columns(state.tx_conn, table)
         reader = Reader(state.container, state.db_name, self._snapdir(state))
         conn = reader.connect()
@@ -1602,6 +1644,10 @@ class Backend:
         if not rows:
             return 0
         if state.in_tx:
+            # COPY is a write: open the transaction's write session on
+            # first use (lease + snapshot), then insert on the working
+            # copy.
+            self._ensure_tx_session(state)
             self._insert_rows(state.tx_conn, table, columns, rows)
             return len(rows)
         if self.wal:
@@ -1632,7 +1678,7 @@ class Backend:
         quote_ident(table)
         for c in columns:
             quote_ident(c)
-        if state.in_tx:
+        if state.tx is not None:
             return self._table_column_oids(state.tx_conn, table, columns)
         reader = Reader(state.container, state.db_name, self._snapdir(state))
         conn = reader.connect()
@@ -1964,9 +2010,22 @@ class Backend:
             if not state.in_tx:
                 raise NoTransaction(
                     "SAVEPOINT can only be used in transaction blocks")
+            # Savepoints need the working copy; opening it here takes
+            # the write lease even if no write has happened yet.
+            self._ensure_tx_session(state)
+            return self._run_one(state.tx_conn, sql, keyword, params,
+                                 state=state)
+        if state.tx is not None:
             return self._run_one(state.tx_conn, sql, keyword, params,
                                  state=state)
         if state.in_tx:
+            # Lazy transaction without a write session yet: reads run on
+            # a fresh reader snapshot (read committed); the first write
+            # opens the session (lease + snapshot) and runs on it.
+            if keyword in READ_KEYWORDS:
+                return self._execute_read(state, [sql], [keyword],
+                                          [params])[0]
+            self._ensure_tx_session(state)
             return self._run_one(state.tx_conn, sql, keyword, params,
                                  state=state)
         if keyword in READ_KEYWORDS:
