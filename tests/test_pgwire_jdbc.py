@@ -110,6 +110,44 @@ def test_rewrite_for_update_stripped():
         "select * from t where x = 4"
 
 
+def test_rewrite_offset_fetch():
+    """Hibernate 6 paginates with OFFSET/FETCH; SQLite wants LIMIT/OFFSET."""
+    assert rewrite_sql("select id from t fetch first ? rows only") == \
+        "select id from t LIMIT ?"
+    assert rewrite_sql("select id from t fetch next 10 rows only") == \
+        "select id from t LIMIT 10"
+    assert rewrite_sql("select id from t fetch first 1 row only") == \
+        "select id from t LIMIT 1"
+    assert rewrite_sql(
+        "select id from t offset ? rows fetch first ? rows only") == \
+        "select id from t LIMIT ? OFFSET ?"
+    assert rewrite_sql("select id from t offset 5 rows") == \
+        "select id from t LIMIT -1 OFFSET 5"
+    # native SQLite LIMIT/OFFSET and unrelated statements untouched
+    assert rewrite_sql("select id from t limit 3 offset 2") == \
+        "select id from t limit 3 offset 2"
+    assert rewrite_sql("select * from t where x = 4") == \
+        "select * from t where x = 4"
+
+
+def test_offset_fetch_wire(served):
+    """End-to-end: Hibernate-shaped pagination returns the right rows."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        client.query("create table page_t(id integer)")
+        client.query("insert into page_t values (1),(2),(3),(4),(5)")
+        cols, rows, _tag = client.query(
+            "select id from page_t order by id "
+            "offset 1 rows fetch first 2 rows only")
+        assert decode_rows(cols, rows) == [[2], [3]]
+        cols, rows, _tag = client.query(
+            "select id from page_t order by id fetch first 1 row only")
+        assert decode_rows(cols, rows) == [[1]]
+    finally:
+        client.close()
+
+
 # -- wire: GUC parsing ------------------------------------------------------------
 
 def test_show_multiword_gucs(served):

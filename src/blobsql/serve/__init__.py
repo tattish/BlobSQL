@@ -780,6 +780,19 @@ _FOR_LOCK_RE = re.compile(
     r"\s+FOR\s+(?:NO\s+KEY\s+UPDATE|KEY\s+SHARE|UPDATE|SHARE)\b[^;]*$",
     re.I | re.S)
 
+# PostgreSQL OFFSET/FETCH pagination (Hibernate 6's PostgreSQL dialect
+# emits "offset ? rows fetch first ? rows only"); SQLite wants
+# LIMIT/OFFSET. An OFFSET without FETCH becomes LIMIT -1 OFFSET n
+# (SQLite requires LIMIT before OFFSET). FETCH ... WITH TIES is not
+# rewritten and fails loudly in SQLite.
+_OFFSET_FETCH_RE = re.compile(
+    r"\s+offset\s+(\?\d*|\d+)\s+rows?\s+"
+    r"fetch\s+(?:first|next)\s+(\?\d*|\d+)\s+rows?\s+only\b", re.I)
+_FETCH_ONLY_RE = re.compile(
+    r"\s+fetch\s+(?:first|next)\s+(\?\d*|\d+)\s+rows?\s+only\b", re.I)
+_OFFSET_ONLY_RE = re.compile(
+    r"\s+offset\s+(\?\d*|\d+)\s+rows?\b(?!\s+fetch\b)", re.I)
+
 # ALTER TABLE ... ALTER [COLUMN] ... (SET DATA) TYPE ..., ADD CONSTRAINT
 # and DROP CONSTRAINT: SQLite cannot run these natively, so _run_one
 # hands them to serve/altersql.py, which rebuilds the table with the
@@ -792,8 +805,8 @@ def rewrite_sql(sql: str) -> str:
     Strips the "public" schema qualifier, parenthesizes DEFAULT now()-
     style function defaults (SQLite requirement), rewrites :: casts,
     quotes aliases that collide with SQLite reserved words, rewrites
-    ILIKE to lower() LIKE lower(), and strips FOR UPDATE/SHARE locking
-    clauses.
+    ILIKE to lower() LIKE lower(), strips FOR UPDATE/SHARE locking
+    clauses, and translates OFFSET/FETCH pagination to LIMIT/OFFSET.
     Applied to every statement before execution; known limitations:
     rewrites inside string literals are not excluded. The array SQL
     surface (subscripts, ANY/ALL, unnest, ARRAY[] literals, @>/<@/&&)
@@ -806,6 +819,9 @@ def rewrite_sql(sql: str) -> str:
     sql = rewrite_alias_keywords(sql)
     sql = _ILIKE_RE.sub(_ilike_repl, sql)
     sql = _FOR_LOCK_RE.sub("", sql)
+    sql = _OFFSET_FETCH_RE.sub(r" LIMIT \2 OFFSET \1", sql)
+    sql = _FETCH_ONLY_RE.sub(r" LIMIT \1", sql)
+    sql = _OFFSET_ONLY_RE.sub(r" LIMIT -1 OFFSET \1", sql)
     # Lazy import: arraysql imports this module (error classes,
     # first_keyword), so the import cannot live at module top.
     from .arraysql import rewrite_array_sql
