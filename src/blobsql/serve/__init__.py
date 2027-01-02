@@ -123,6 +123,14 @@ class TransactionAborted(ServeError):
     sqlstate = "25P02"
 
 
+class TransactionRollback(ServeError):
+    """COMMIT lost a concurrent-update race and the transaction could not
+    be replayed on a fresh snapshot (non-replayable content or replay
+    exhaustion)."""
+
+    sqlstate = "40001"
+
+
 class DuplicateTransaction(ServeError):
     sqlstate = "25001"
 
@@ -1043,6 +1051,14 @@ class ConnectionState:
         # fresh reader snapshots (read committed).
         self.tx_open = False
         self.tx_failed = False
+        # Statements executed on the transaction's working copy, in order
+        # (writes and savepoint control only). Used to replay the
+        # transaction on a fresh snapshot when its COMMIT loses a
+        # concurrent-update race; None marks the transaction
+        # non-replayable (e.g. it contains a COPY, whose data is not in
+        # the log).
+        self.tx_log: list[tuple[str, list | None]] | None = None
+        self.tx_replaying = False
         # synchronous_commit GUC: session default (derived from the
         # backend's wal_sync flag) plus a SET LOCAL override for the
         # current transaction. Read at COMMIT time, as in PostgreSQL.
@@ -1114,8 +1130,14 @@ class Backend:
     wal_max_retries: bounded internal retries of an autocommit WAL write
     that keeps losing the snapshot race (then the client gets 40001).
     lease_wait / tx_lease_ttl: Phase 1 lease tuning - wait up to
-    lease_wait seconds for a contested lease, and hold the explicit-
-    transaction lease with tx_lease_ttl TTL. Unused in WAL mode (WAL
+    lease_wait seconds for a contested lease (autocommit writes and
+    commit critical sections), and size the lease TTL with tx_lease_ttl.
+    Explicit transactions do NOT hold the lease for their lifetime: they
+    snapshot at their first write and take the lease only inside COMMIT,
+    replaying their recorded statements on a fresh snapshot when the tip
+    moved (up to tx_replay_max times, then 40001) - holding it for the
+    whole transaction self-deadlocks clients that write on a second
+    connection mid-transaction. Unused in WAL mode (WAL
     sessions take no lease).
     """
 
@@ -1127,7 +1149,8 @@ class Backend:
                  wal: bool = False, wal_self_apply: int = 0,
                  wal_max_retries: int = 10, lease_wait: float = 60.0,
                  tx_lease_ttl: float = TX_LEASE_TTL,
-                 wal_sync: bool = False, wal_sync_timeout: float = 30.0):
+                 wal_sync: bool = False, wal_sync_timeout: float = 30.0,
+                 tx_replay_max: int = 3):
         if router is None:
             if container is None:
                 raise ValueError(
@@ -1150,6 +1173,7 @@ class Backend:
         self.wal_sync_timeout = wal_sync_timeout
         self.lease_wait = lease_wait
         self.tx_lease_ttl = tx_lease_ttl
+        self.tx_replay_max = max(0, tx_replay_max)
 
     def _guc_value(self, state: "ConnectionState") -> str:
         """Effective synchronous_commit value: the SET LOCAL override when
@@ -1311,15 +1335,19 @@ class Backend:
                 "there is already a transaction in progress")
         state.tx_open = True
         state.tx_failed = False
+        state.tx_log = []
+        state.tx_replaying = False
 
     def _ensure_tx_session(self, state: ConnectionState) -> None:
         """Create the transaction's WriteSession on first use.
 
-        Non-WAL mode: acquires the write lease (waiting up to
-        lease_wait) and snapshots the current tip, so the transaction
-        writes against the latest committed state. WAL mode: snapshots
-        the effective state once; a concurrent commit before COMMIT
-        still surfaces as WalSnapshotStale (SQLSTATE 40001).
+        The session defers the write lease to COMMIT (defer_lease, Phase 1
+        only), so the transaction holds no lease between statements and
+        overlapping transactions on different connections can coexist; a
+        COMMIT that loses a concurrent-update race replays the
+        transaction's recorded statements on a fresh snapshot (commit_tx).
+        WAL mode sessions never take a lease and keep their documented
+        40001-on-conflict contract (no replay).
         """
         if state.tx is not None:
             return
@@ -1330,7 +1358,8 @@ class Backend:
                                lease_wait=self.lease_wait,
                                wal=self.wal, delta=self.wal,
                                wal_self_apply_threshold=self.wal_self_apply,
-                               wal_fold_timeout=self.wal_sync_timeout)
+                               wal_fold_timeout=self.wal_sync_timeout,
+                               defer_lease=not self.wal)
         session.__enter__()
         state.tx = session
         state.tx_conn = session.connect()
@@ -1342,6 +1371,20 @@ class Backend:
         COMMIT outside a transaction is a no-op (PostgreSQL warns; we stay
         silent). COMMIT inside a failed transaction rolls back and reports
         "ROLLBACK", as PostgreSQL does.
+
+        The transaction's Phase 1 session defers the write lease to this
+        commit, so another connection may have committed since the
+        transaction snapshotted the tip. When that happens the commit
+        raises WriteConflict and the transaction is REPLAYED: its
+        recorded statements re-execute on a fresh snapshot and the commit
+        is retried (up to tx_replay_max times). Replay never duplicates
+        writes (the transaction never committed) and never clobbers the
+        concurrent commit; what it cannot preserve is serializability
+        with reads the client already saw - the same anomaly
+        read-committed isolation allows. A transaction that cannot be
+        replayed (COPY content, exhausted retries, a replayed statement
+        that now fails) rolls back with SQLSTATE 40001. WAL explicit
+        transactions keep their 40001-on-conflict contract (no replay).
         """
         if not state.in_tx:
             return "COMMIT"
@@ -1349,54 +1392,94 @@ class Backend:
         # read the GUC while in_tx still holds, so a SET LOCAL override
         # applies to this COMMIT (PostgreSQL reads the value at COMMIT time)
         consistency = self._consistency_for(state)
-        session, conn = state.tx, state.tx_conn
-        state.tx = None
-        state.tx_conn = None
-        state.tx_open = False
-        state.tx_failed = False
-        state.tx_synchronous_commit = None
-        if session is None:
-            # no write ever happened: nothing to commit or roll back
-            return "ROLLBACK" if failed else "COMMIT"
         if failed:
-            try:
-                conn.close()
-            except Exception:
-                pass
-            session.abort()
+            self._drop_tx_session(state)
+            self._clear_tx(state)
             return "ROLLBACK"
-        try:
-            conn.commit()
-            conn.close()
-            session.consistency = consistency
-            session.commit()
-            session.__exit__(None, None, None)
-            return "COMMIT"
-        except Exception:
+        attempts = 0
+        while True:
+            session, conn = state.tx, state.tx_conn
+            if session is None:
+                # no write ever happened: nothing to commit
+                self._clear_tx(state)
+                return "COMMIT"
             try:
+                conn.commit()
                 conn.close()
+                session.consistency = consistency
+                session.commit()
+                session.__exit__(None, None, None)
+                self._clear_tx(state)
+                return "COMMIT"
+            except (WriteConflict, WalSnapshotStale):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                session.abort()
+                state.tx = None
+                state.tx_conn = None
+                # Replay is a Phase 1 (non-WAL) mechanism: WAL explicit
+                # transactions keep their documented 40001 contract (the
+                # client retries the whole transaction).
+                if (not session.defer_lease or state.tx_log is None
+                        or attempts >= self.tx_replay_max):
+                    self._clear_tx(state)
+                    raise
+                attempts += 1
+                try:
+                    state.tx_replaying = True
+                    self._ensure_tx_session(state)
+                    for sql, params in state.tx_log:
+                        self._run_one(state.tx_conn, sql,
+                                      first_keyword(sql), params,
+                                      state=state)
+                except Exception as replay_err:
+                    self._drop_tx_session(state)
+                    self._clear_tx(state)
+                    raise TransactionRollback(
+                        "transaction replay failed after a concurrent "
+                        f"update: {replay_err}") from replay_err
+                finally:
+                    state.tx_replaying = False
             except Exception:
-                pass
-            session.abort()
-            raise
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                session.abort()
+                self._clear_tx(state)
+                raise
 
-    def abort_tx(self, state: ConnectionState) -> str:
-        """Roll back the explicit transaction; returns the command tag."""
-        if not state.in_tx:
-            return "ROLLBACK"
+    def _drop_tx_session(self, state: ConnectionState) -> None:
+        """Abort and detach the transaction's write session, if any."""
         session, conn = state.tx, state.tx_conn
         state.tx = None
         state.tx_conn = None
-        state.tx_open = False
-        state.tx_failed = False
-        state.tx_synchronous_commit = None
         if session is None:
-            return "ROLLBACK"
+            return
         try:
             conn.close()
         except Exception:
             pass
         session.abort()
+
+    def _clear_tx(self, state: ConnectionState) -> None:
+        """Reset all per-transaction state (transaction is over)."""
+        state.tx = None
+        state.tx_conn = None
+        state.tx_open = False
+        state.tx_failed = False
+        state.tx_synchronous_commit = None
+        state.tx_log = None
+        state.tx_replaying = False
+
+    def abort_tx(self, state: ConnectionState) -> str:
+        """Roll back the explicit transaction; returns the command tag."""
+        if not state.in_tx:
+            return "ROLLBACK"
+        self._drop_tx_session(state)
+        self._clear_tx(state)
         return "ROLLBACK"
 
     # -- execution -------------------------------------------------------------
@@ -1645,9 +1728,11 @@ class Backend:
             return 0
         if state.in_tx:
             # COPY is a write: open the transaction's write session on
-            # first use (lease + snapshot), then insert on the working
-            # copy.
+            # first use (snapshot at first write), then insert on the
+            # working copy. The copied rows are not in the statement
+            # log, so the transaction becomes non-replayable.
             self._ensure_tx_session(state)
+            state.tx_log = None
             self._insert_rows(state.tx_conn, table, columns, rows)
             return len(rows)
         if self.wal:
@@ -2161,6 +2246,16 @@ class Backend:
                 kind, conn, stmt, params or [], catalog, holder)
             return Result(columns=cols, rows=rows, col_oids=oids,
                           tag=f"SELECT {len(rows)}", keyword="SELECT")
+        if (state is not None and state.tx is not None
+                and conn is state.tx_conn and not state.tx_replaying
+                and state.tx_log is not None
+                and keyword not in READ_KEYWORDS):
+            # Record the write for commit-time replay (commit_tx): the
+            # statement log re-executes on a fresh snapshot when the
+            # COMMIT loses a concurrent-update race. Intercepted metadata
+            # shapes returned above are reads and are not recorded.
+            state.tx_log.append(
+                (stmt, list(params) if params is not None else None))
         if keyword == "ALTER":
             # ALTER COLUMN TYPE / ADD CONSTRAINT / DROP CONSTRAINT:
             # emulated by a table rebuild (serve/altersql.py).

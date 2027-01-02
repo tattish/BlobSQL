@@ -95,7 +95,8 @@ class WriteSession:
                  wal: bool = False,
                  wal_self_apply_threshold: int = 0,
                  wal_fold_timeout: float = 30.0,
-                 writer_id: str | None = None):
+                 writer_id: str | None = None,
+                 defer_lease: bool = False):
         """consistency: "eventual" (default), "strong" (read-your-writes:
         block after commit until the commit is visible to a fresh poll),
         or "folded" (full sync, WAL mode only: block after append until
@@ -118,7 +119,17 @@ class WriteSession:
         runs one apply tick on exit. 0 = never self-apply.
         wal_fold_timeout: with consistency="folded", seconds to wait for
         our entry to be folded before failing with WriteConflict.
-        """
+
+        defer_lease: do not take the write lease at __enter__; take it only
+        inside commit(), for the commit critical section alone. The session
+        snapshots the tip at __enter__ like any other, so overlapping
+        transactions can coexist; if the tip has moved by commit time,
+        commit raises WriteConflict instead of writing an image that would
+        clobber the concurrent commit - the caller replays the transaction
+        on a fresh snapshot (the wire frontend does this for explicit
+        transactions, which cannot hold the lease for their whole lifetime
+        without self-deadlocking clients that write on a second connection
+        mid-transaction)."""
         if consistency not in ("eventual", "strong", "folded"):
             raise ValueError(f"unknown consistency: {consistency!r}")
         if consistency == "folded" and not wal:
@@ -135,7 +146,9 @@ class WriteSession:
         self.wal_self_apply_threshold = wal_self_apply_threshold
         self.wal_fold_timeout = wal_fold_timeout
         self.writer_id = writer_id
+        self.defer_lease = defer_lease
         self.lease: dict | None = None
+        self.base_version: int = 0
         self.workdir: str | None = None
         self.db_path: str | None = None
         self.committed = False
@@ -231,17 +244,11 @@ class WriteSession:
             # Phase 1: lease the touched domains. Phase 2 (WAL) sessions
             # take no lease at all - they never commit the manifest, and a
             # lease would serialize every writer against the applier.
-            deadline = time.monotonic() + self.lease_wait
-            while True:
-                try:
-                    self.lease = self.container.acquire_lease(
-                        self.db_name, owner=self.owner, ttl=self.lease_ttl,
-                        domains=self._domains)
-                    break
-                except LeaseError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.5)
+            # defer_lease sessions (explicit transactions) take the lease
+            # only inside commit(), so overlapping transactions can
+            # coexist instead of self-deadlocking on it.
+            if not self.defer_lease:
+                self._acquire_lease_blocking()
             self.workdir = tempfile.mkdtemp(prefix="blobsql-write-")
             self.db_path = os.path.join(self.workdir, "db.sqlite")
             self._prepare_working_copy()
@@ -257,6 +264,20 @@ class WriteSession:
         self._wal_snapshot = self._snapshot_effective_state()
         self._prepare_working_copy()
         return self
+
+    def _acquire_lease_blocking(self) -> None:
+        """Take the write lease, retrying until lease_wait elapses."""
+        deadline = time.monotonic() + self.lease_wait
+        while True:
+            try:
+                self.lease = self.container.acquire_lease(
+                    self.db_name, owner=self.owner, ttl=self.lease_ttl,
+                    domains=self._domains)
+                return
+            except LeaseError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.5)
 
     def __exit__(self, exc_type, exc, tb) -> bool:
         try:
@@ -389,6 +410,7 @@ class WriteSession:
             return
         manifest = self.container.poll()
         db = manifest.tip(self.db_name)
+        self.base_version = db.version if db is not None else 0
         if db is not None:
             # Start from the latest committed image so the session edits on
             # top of current state (blocks come from the infinite cache).
@@ -485,10 +507,15 @@ class WriteSession:
         The caller should retry the whole session (open a new WriteSession,
         re-apply the changes, commit again). Full (non-delta) WAL writes are
         immune (they carry the complete image) and never raise this.
+
+        defer_lease sessions take the lease only for the commit critical
+        section and raise WriteConflict when the tip moved since the
+        session's snapshot (see the class docstring); the lease is released
+        by abort()/__exit__ on every path.
         """
         if self.committed:
             return self.committed_version
-        if self.lease is None and not self.wal:
+        if self.lease is None and not self.wal and not self.defer_lease:
             raise RuntimeError("session not started")
         if self.wal:
             return self._commit_wal()
@@ -496,6 +523,20 @@ class WriteSession:
         blocks = self.container._split(image)
         c = self.container
         manifest = c._fetch_manifest()
+        if self.defer_lease:
+            # The lease is taken only now, for the commit critical section.
+            # If the tip moved since this session snapshotted it, refuse
+            # with WriteConflict: writing this session's image would
+            # clobber the concurrent commit, so the caller must replay the
+            # transaction on a fresh snapshot instead.
+            self._acquire_lease_blocking()
+            manifest = c._fetch_manifest()
+            tip = manifest.tip(self.db_name)
+            if (tip.version if tip is not None else 0) != self.base_version:
+                raise WriteConflict(
+                    f"commit base moved for {self.db_name!r} "
+                    f"(base {self.base_version}, tip "
+                    f"{tip.version if tip is not None else 0})")
         attempts = 0
         domains: list[str] = []
         while True:
@@ -549,6 +590,13 @@ class WriteSession:
                 c._commit_manifest(manifest)
                 break
             except PreconditionFailed:
+                if self.defer_lease:
+                    # We hold the lease and verified the tip, so this is a
+                    # lease-expiry race; never retry the same image (it
+                    # would clobber the concurrent commit) - let the caller
+                    # replay the transaction instead.
+                    raise WriteConflict(
+                        f"commit race for {self.db_name!r}") from None
                 if attempts > 50:
                     raise WriteConflict(
                         f"could not commit {self.db_name!r} after {attempts} attempts")

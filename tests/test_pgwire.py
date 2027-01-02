@@ -1261,6 +1261,54 @@ def test_lazy_begin_commit_without_writes(served):
         client.close()
 
 
+def test_commit_replays_after_concurrent_commit(served):
+    """An explicit transaction holds no lease between statements, so a
+    second connection can write and commit mid-transaction; the first
+    transaction's COMMIT then replays its statements on a fresh snapshot
+    instead of deadlocking or clobbering the concurrent write."""
+    _c, port, _snap = served
+    first, second = PGClient(port), PGClient(port)
+    try:
+        first.query("BEGIN")
+        first.query("INSERT INTO items (id, name) VALUES (20, 'twenty')")
+        # The open transaction holds no lease: the second connection
+        # writes and commits without waiting (previously this blocked
+        # behind the first transaction's lease until lease_wait).
+        second.query("INSERT INTO items (id, name) VALUES (21, 'one')")
+        # COMMIT lost the race -> replay on a fresh snapshot -> success.
+        _c1, _r1, tag = first.query("COMMIT")
+        assert tag == "COMMIT"
+        cols, rows, _tag = second.query(
+            "SELECT name FROM items WHERE id IN (20, 21) ORDER BY id")
+        assert decode_rows(cols, rows) == [["twenty"], ["one"]]
+    finally:
+        first.close()
+        second.close()
+
+
+def test_commit_replay_failure_rolls_back_40001(served):
+    """When a replayed statement now fails (the concurrent transaction
+    created the same table), the COMMIT rolls back with 40001 instead of
+    clobbering or half-applying."""
+    _c, port, _snap = served
+    first, second = PGClient(port), PGClient(port)
+    try:
+        first.query("BEGIN")
+        first.query("CREATE TABLE clash (a INTEGER)")
+        second.query("CREATE TABLE clash (a INTEGER)")
+        with pytest.raises(PgError) as err:
+            first.query("COMMIT")
+        assert err.value.code == "40001"
+        # The first transaction rolled back; the second one's table stands.
+        assert first.last_status == b"I"
+        cols, rows, _tag = second.query(
+            "SELECT count(*) FROM clash")
+        assert decode_rows(cols, rows) == [[0]]
+    finally:
+        first.close()
+        second.close()
+
+
 # -- P3: SCRAM-SHA-256 auth ---------------------------------------------------------
 
 def test_scram_rfc7677_vector():
