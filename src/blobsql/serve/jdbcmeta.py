@@ -135,6 +135,11 @@ _MATCHERS: list[tuple[str, re.Pattern]] = [
     ("advisory_unlock", re.compile(r"pg_advisory_unlock\s*\(", re.I)),
     ("advisory_lock_from", re.compile(r"from\s+pg_advisory_lock\s*\(", re.I)),
     ("advisory_lock", re.compile(r"pg_advisory_lock\s*\(", re.I)),
+    # Transaction-level variants (Flyway's migration lock): released at
+    # COMMIT/ROLLBACK via release_xact_locks, as in PostgreSQL.
+    ("advisory_xact_try", re.compile(r"pg_try_advisory_xact_lock\s*\(",
+                                     re.I)),
+    ("advisory_xact_lock", re.compile(r"pg_advisory_xact_lock\s*\(", re.I)),
     ("constraint_lookup",
      re.compile(r"pg_get_constraintdef\s*\(\s*con\.oid\s*\)\s*=\s*\?", re.I)),
     ("checks", re.compile(r"pg_get_constraintdef", re.I)),
@@ -421,6 +426,9 @@ class _AdvisoryLocks:
     def __init__(self) -> None:
         self._cond = threading.Condition()
         self._held: dict[int, list] = {}  # key -> [owner object, count]
+        # Transaction-level locks: key -> [owner, count]; released at
+        # transaction end (release_xact_locks), like PostgreSQL.
+        self._xact_held: dict[int, list] = {}
 
     def try_lock(self, key: int, holder) -> bool:
         with self._cond:
@@ -456,13 +464,66 @@ class _AdvisoryLocks:
             self._cond.notify_all()
             return True
 
+    def try_xact_lock(self, key: int, holder) -> bool:
+        with self._cond:
+            entry = self._xact_held.get(key)
+            if entry is None:
+                self._xact_held[key] = [holder, 1]
+                return True
+            if entry[0] is holder:
+                entry[1] += 1
+                return True
+            return False
+
+    def xact_lock(self, key: int, holder) -> None:
+        with self._cond:
+            while True:
+                entry = self._xact_held.get(key)
+                if entry is None:
+                    self._xact_held[key] = [holder, 1]
+                    return
+                if entry[0] is holder:
+                    entry[1] += 1
+                    return
+                self._cond.wait()
+
+    def release_xact_locks(self, holder) -> None:
+        """Drop every transaction-level lock held by holder (COMMIT /
+        ROLLBACK / connection end), as PostgreSQL does."""
+        with self._cond:
+            for key in [k for k, v in self._xact_held.items()
+                        if v[0] is holder]:
+                del self._xact_held[key]
+            self._cond.notify_all()
+
+    def release_session_locks(self, holder) -> None:
+        """Drop every session-level lock held by holder (connection
+        end), as PostgreSQL does at session end."""
+        with self._cond:
+            for key in [k for k, v in self._held.items()
+                        if v[0] is holder]:
+                del self._held[key]
+            self._cond.notify_all()
+
 
 _LOCKS = _AdvisoryLocks()
 
 
 def _lock_key(sql: str) -> int:
-    m = re.search(r"advisory_(?:un)?lock\s*\(\s*(-?\d+)", sql, re.I)
+    m = re.search(r"advisory_(?:xact_)?(?:un)?lock\s*\(\s*(-?\d+)", sql, re.I)
     return int(m.group(1)) if m else 0
+
+
+def release_xact_locks(holder) -> None:
+    """Release the holder's transaction-level advisory locks; called by
+    the serve layer at COMMIT/ROLLBACK."""
+    _LOCKS.release_xact_locks(holder)
+
+
+def release_session_locks(holder) -> None:
+    """Release the holder's session-level advisory locks; called by the
+    serve layer when the connection closes."""
+    _LOCKS.release_session_locks(holder)
 
 
 # -- answers -----------------------------------------------------------------------
@@ -533,6 +594,12 @@ def _answer_advisory(kind: str, sql: str, holder):
     if kind == "advisory_unlock":
         ok = _LOCKS.unlock(key, holder)
         return (["pg_advisory_unlock"], [(ok,)], [16])
+    if kind == "advisory_xact_try":
+        ok = _LOCKS.try_xact_lock(key, holder)
+        return (["pg_try_advisory_xact_lock"], [(ok,)], [16])
+    if kind == "advisory_xact_lock":
+        _LOCKS.xact_lock(key, holder)
+        return (["pg_advisory_xact_lock"], [(None,)], [25])
     if kind == "advisory_lock_from":
         _LOCKS.lock(key, holder)
         return (["?column?"], [(True,)], [16])

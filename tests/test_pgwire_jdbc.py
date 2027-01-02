@@ -357,3 +357,31 @@ def test_uc_shaped_ddl(served):
         assert tag == "ALTER TABLE"
     finally:
         client.close()
+
+
+# -- wire: transaction-level advisory locks (Flyway migration lock) -----------------
+
+def test_advisory_xact_lock_wire(served):
+    """pg_try_advisory_xact_lock over the wire: refused for a second
+    session while held, granted after the holder's COMMIT."""
+    _c, port, _snap = served
+    holder, contender = PGClient(port), PGClient(port)
+    try:
+        holder.query("BEGIN")
+        cols, rows, _tag = holder.query(
+            "SELECT pg_try_advisory_xact_lock(77431444244575)")
+        assert decode_rows(cols, rows) == [["t"]]
+        # Another session is refused while the transaction holds it.
+        cols, rows, _tag = contender.query(
+            "SELECT pg_try_advisory_xact_lock(77431444244575)")
+        assert decode_rows(cols, rows) == [["f"]]
+        # COMMIT releases the lock (as in PostgreSQL).
+        holder.query("COMMIT")
+        contender.query("BEGIN")
+        cols, rows, _tag = contender.query(
+            "SELECT pg_try_advisory_xact_lock(77431444244575)")
+        assert decode_rows(cols, rows) == [["t"]]
+        contender.query("ROLLBACK")
+    finally:
+        holder.close()
+        contender.close()

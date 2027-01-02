@@ -333,6 +333,8 @@ GET_CATALOGS_SQL = (
     ("SELECT pg_try_advisory_lock(123)", "advisory_try"),
     ("SELECT true FROM pg_advisory_lock(123)", "advisory_lock_from"),
     ("SELECT pg_advisory_unlock(123)", "advisory_unlock"),
+    ("SELECT pg_try_advisory_xact_lock(123)", "advisory_xact_try"),
+    ("SELECT pg_advisory_xact_lock(123)", "advisory_xact_lock"),
     ("SELECT 1", None),
     ("SELECT * FROM uc_tables", None),
     ("CREATE TABLE t (id integer)", None),
@@ -636,6 +638,61 @@ def test_advisory_lock_from_shape():
     assert rows == [(True,)]
     jdbcmeta.answer("advisory_unlock", None, "SELECT pg_advisory_unlock(7)",
                     [], "", holder)
+
+
+def test_advisory_xact_lock_cycle():
+    """Transaction-level locks (Flyway's migration lock): refused for
+    other holders, re-entrant for the owner, released at tx end."""
+    holder_a, holder_b = object(), object()
+    cols, rows, oids = jdbcmeta.answer(
+        "advisory_xact_try", None,
+        "SELECT pg_try_advisory_xact_lock(77431444244575)", [], "",
+        holder_a)
+    assert cols == ["pg_try_advisory_xact_lock"] and oids == [16]
+    assert rows == [(True,)]
+    # Same holder re-enters; another holder is refused.
+    assert jdbcmeta.answer("advisory_xact_try", None,
+                           "SELECT pg_try_advisory_xact_lock(77431444244575)",
+                           [], "", holder_a)[1] == [(True,)]
+    assert jdbcmeta.answer("advisory_xact_try", None,
+                           "SELECT pg_try_advisory_xact_lock(77431444244575)",
+                           [], "", holder_b)[1] == [(False,)]
+    # Session-level unlock does NOT release an xact lock (as in PG).
+    assert jdbcmeta.answer("advisory_unlock", None,
+                           "SELECT pg_advisory_unlock(77431444244575)",
+                           [], "", holder_a)[1] == [(False,)]
+    assert jdbcmeta.answer("advisory_xact_try", None,
+                           "SELECT pg_try_advisory_xact_lock(77431444244575)",
+                           [], "", holder_b)[1] == [(False,)]
+    # Transaction end releases; the blocking holder can now take it.
+    jdbcmeta.release_xact_locks(holder_a)
+    assert jdbcmeta.answer("advisory_xact_try", None,
+                           "SELECT pg_try_advisory_xact_lock(77431444244575)",
+                           [], "", holder_b)[1] == [(True,)]
+    jdbcmeta.release_xact_locks(holder_b)
+
+
+def test_advisory_xact_lock_blocking_shape():
+    holder = object()
+    cols, rows, oids = jdbcmeta.answer(
+        "advisory_xact_lock", None,
+        "SELECT pg_advisory_xact_lock(99)", [], "", holder)
+    assert rows == [(None,)] and oids == [25]
+    jdbcmeta.release_xact_locks(holder)
+
+
+def test_session_locks_released_on_close():
+    holder_a, holder_b = object(), object()
+    jdbcmeta.answer("advisory_try", None, "SELECT pg_try_advisory_lock(5)",
+                    [], "", holder_a)
+    assert jdbcmeta.answer("advisory_try", None,
+                           "SELECT pg_try_advisory_lock(5)", [], "",
+                           holder_b)[1] == [(False,)]
+    jdbcmeta.release_session_locks(holder_a)
+    assert jdbcmeta.answer("advisory_try", None,
+                           "SELECT pg_try_advisory_lock(5)", [], "",
+                           holder_b)[1] == [(True,)]
+    jdbcmeta.release_session_locks(holder_b)
 
 
 # -- altersql: ALTER TABLE rebuild ------------------------------------------------------

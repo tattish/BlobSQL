@@ -1042,7 +1042,12 @@ class ConnectionState:
         return b"T" if self.in_tx else b"I"
 
     def close(self) -> None:
-        """Roll back any open transaction (connection drop = rollback)."""
+        """Roll back any open transaction (connection drop = rollback);
+        release this session's advisory locks, as PostgreSQL does at
+        session end."""
+        from . import jdbcmeta
+        jdbcmeta.release_xact_locks(self)
+        jdbcmeta.release_session_locks(self)
         if self.in_tx:
             self.backend.abort_tx(self)
 
@@ -1910,8 +1915,12 @@ class Backend:
             self.begin_tx(state)
             return Result(tag="BEGIN", keyword=keyword)
         if keyword in TX_COMMIT:
+            from . import jdbcmeta
+            jdbcmeta.release_xact_locks(state)
             return Result(tag=self.commit_tx(state), keyword=keyword)
         if keyword == "ROLLBACK" and (len(words) < 2 or words[1] != "TO"):
+            from . import jdbcmeta
+            jdbcmeta.release_xact_locks(state)
             return Result(tag=self.abort_tx(state), keyword=keyword)
         if state.tx_failed:
             raise TransactionAborted(
