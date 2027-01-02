@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import datetime as dt
 import os
 import re
 import socket
@@ -314,15 +315,34 @@ def _encode_binary_value(value, oid: int) -> bytes:
         return struct.pack("!i", int(value))
     if oid == OID_INT8:
         return struct.pack("!q", int(value))
+    if oid == 26:  # oid: unsigned int32
+        return struct.pack("!I", int(value))
     if oid == OID_FLOAT4:
         return struct.pack("!f", float(value))
     if oid == OID_FLOAT8:
         return struct.pack("!d", float(value))
+    if oid == OID_DATE:
+        # storage form is the ISO text; binary is int32 days since
+        # 2000-01-01 (the PostgreSQL date epoch)
+        day = dt.date.fromisoformat(str(value).strip()[:10])
+        return struct.pack("!i", (day - dt.date(2000, 1, 1)).days)
     if oid == OID_BYTEA and isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     if isinstance(value, (bytes, bytearray, memoryview)):
         return bytes(value)
     return str(value).encode("utf-8")
+
+
+# OIDs whose binary result encoding is correct above (text-like types
+# send their UTF-8 bytes, as in PostgreSQL). Anything else - numeric's
+# digit-array form, json (no binary format in PostgreSQL either) - is
+# refused loudly at DataRow time rather than silently misencoded.
+# Array OIDs join via their codecs in serve/arrays.py.
+_BINARY_RESULT_OIDS = frozenset({
+    OID_BOOL, OID_BYTEA, OID_INT2, OID_INT4, OID_INT8, 26, 19,
+    OID_FLOAT4, OID_FLOAT8, OID_TEXT, OID_VARCHAR, OID_DATE,
+    OID_TIMESTAMP, OID_TIMESTAMPTZ, OID_UUID, OID_JSONB,
+}) | frozenset(ARRAY_OID_TO_ELEM)
 
 
 def _infer_oids(columns: list[str], rows: list[tuple]) -> list[int]:
@@ -797,15 +817,13 @@ class PGHandler:
                 values.append(payload[off:off + ln])
                 off += ln
         result_fmts = [read_i16() for _ in range(max(read_i16(), 0))]
-        if any(f != 0 for f in result_fmts):
-            raise UnsupportedStatement(
-                "binary result formats are not supported yet")
         param_oids = stmt["param_oids"]
         decoded = []
         for i, raw in enumerate(values):
             oid = param_oids[i] if i < len(param_oids) else 0
             decoded.append(decode_param(raw, fmt_for(i), oid))
-        self.portals[portal_name] = {"stmt": stmt_name, "params": decoded}
+        self.portals[portal_name] = {"stmt": stmt_name, "params": decoded,
+                                     "result_fmts": result_fmts}
         self._send(b"2")  # BindComplete
 
     def _msg_describe(self, payload: bytes) -> None:
@@ -865,10 +883,11 @@ class PGHandler:
             return
         params = [portal["params"][s] for s in stmt["slots"]]
         results = self.backend.execute_one(self.state, stmt["sql"], params)
+        result_fmts = portal.get("result_fmts") or []
         for res in results:
             if res.columns:
                 oids = _resolve_oids(res.columns, res.rows, res.col_oids)
-                self._send_data_rows(res.rows, oids)
+                self._send_data_rows(res.rows, oids, result_fmts)
             self._send_str(b"C", res.tag)
 
     def _msg_close(self, payload: bytes) -> None:
@@ -1066,7 +1085,14 @@ class PGHandler:
                                    _TYPLEN.get(oid, -1), -1, 0)
         self._send(b"T", payload)
 
-    def _send_data_rows(self, rows: list[tuple], oids: list[int]) -> None:
+    def _send_data_rows(self, rows: list[tuple], oids: list[int],
+                        fmts: list[int] | None = None) -> None:
+        """DataRows in the formats the Bind requested (default: all text).
+
+        One format code applies to every column; otherwise codes are
+        per-column with text as the default, as in the Bind message.
+        """
+        fmts = fmts or []
         for row in rows:
             payload = struct.pack("!h", len(row))
             for i, value in enumerate(row):
@@ -1074,6 +1100,15 @@ class PGHandler:
                     payload += struct.pack("!i", -1)
                 else:
                     oid = oids[i] if i < len(oids) else OID_TEXT
-                    data = _encode_value(value, oid)
+                    fmt = (fmts[0] if len(fmts) == 1
+                           else fmts[i] if fmts and i < len(fmts) else 0)
+                    if fmt == 1:
+                        if oid not in _BINARY_RESULT_OIDS:
+                            raise UnsupportedStatement(
+                                f"binary result format for type OID {oid} "
+                                f"is not supported yet")
+                        data = _encode_binary_value(value, oid)
+                    else:
+                        data = _encode_value(value, oid)
                     payload += struct.pack("!i", len(data)) + data
             self._send(b"D", payload)

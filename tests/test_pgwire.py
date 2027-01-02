@@ -214,12 +214,14 @@ class PGClient:
         return self._collect_until_ready()
 
     def execute_extended(self, sql, params=(), param_oids=None,
-                         param_fmts=None):
+                         param_fmts=None, result_fmts=None):
         """Extended protocol: Parse/Bind/Describe(portal)/Execute/Sync.
 
         params are sent in text format unless param_fmts gives per-param
         format codes (0=text, 1=binary); param_oids declares their types
-        (0 = unspecified). Returns (columns, rows, tag).
+        (0 = unspecified). result_fmts requests result formats the same
+        way (None = all text). Returns (columns, rows, tag); rows hold
+        raw bytes per value, so binary results stay inspectable.
         """
         param_oids = list(param_oids or [0] * len(params))
         parse = (b"\x00" + sql.encode() + b"\x00"
@@ -244,7 +246,11 @@ class PGClient:
                 else:
                     b = v if isinstance(v, bytes) else str(v).encode()
                 bind += struct.pack("!i", len(b)) + b
-        bind += struct.pack("!h", 0)  # result formats: none = all text
+        if result_fmts:
+            bind += struct.pack("!h", len(result_fmts))
+            bind += b"".join(struct.pack("!h", f) for f in result_fmts)
+        else:
+            bind += struct.pack("!h", 0)  # result formats: none = all text
         self._send_msg(b"B", bind)
         self._send_msg(b"D", b"P\x00")  # Describe portal
         self._send_msg(b"E", b"\x00" + struct.pack("!i", 0))  # Execute

@@ -52,7 +52,9 @@ import re
 import socket
 import sqlite3
 import threading
+import time
 import traceback
+import uuid as _uuid
 from dataclasses import dataclass, field
 
 from ..backends import StorageError, store_from_uri
@@ -734,6 +736,14 @@ def rewrite_alias_keywords(sql: str) -> str:
 # with it ("public"."items"), which SQLite would read as an attached database.
 _PUBLIC_QUALIFIER_RE = re.compile(r'"public"\s*\.\s*|\bpublic\s*\.\s*', re.I)
 
+# SQLite only accepts parenthesized expressions as non-constant column
+# defaults; PostgreSQL's DEFAULT now() / DEFAULT gen_random_uuid() need
+# the parentheses added (the functions themselves are registered on
+# every connection in _prepare_conn).
+_DEFAULT_FUNC_RE = re.compile(
+    r"\bDEFAULT\s+(now|statement_timestamp|transaction_timestamp"
+    r"|gen_random_uuid)\s*\(\s*\)", re.I)
+
 # PostgreSQL cast syntax expr::type -> CAST(expr AS type). Handles simple
 # identifiers, quoted identifiers and string literals as the operand.
 _CAST_RE = re.compile(
@@ -771,9 +781,11 @@ _FOR_LOCK_RE = re.compile(
 def rewrite_sql(sql: str) -> str:
     """Translate PostgreSQL-isms in client SQL to SQLite-executable SQL.
 
-    Strips the "public" schema qualifier, rewrites :: casts, quotes
-    aliases that collide with SQLite reserved words, rewrites ILIKE to
-    lower() LIKE lower(), and strips FOR UPDATE/SHARE locking clauses.
+    Strips the "public" schema qualifier, parenthesizes DEFAULT now()-
+    style function defaults (SQLite requirement), rewrites :: casts,
+    quotes aliases that collide with SQLite reserved words, rewrites
+    ILIKE to lower() LIKE lower(), and strips FOR UPDATE/SHARE locking
+    clauses.
     Applied to every statement before execution; known limitations:
     rewrites inside string literals are not excluded. The array SQL
     surface (subscripts, ANY/ALL, unnest, ARRAY[] literals, @>/<@/&&)
@@ -781,6 +793,7 @@ def rewrite_sql(sql: str) -> str:
     DDL excluded there).
     """
     sql = _PUBLIC_QUALIFIER_RE.sub("", sql)
+    sql = _DEFAULT_FUNC_RE.sub(r"DEFAULT (\1())", sql)
     sql = _CAST_RE.sub(r"CAST(\1 AS \2)", sql)
     sql = rewrite_alias_keywords(sql)
     sql = _ILIKE_RE.sub(_ilike_repl, sql)
@@ -1520,6 +1533,19 @@ class Backend:
         conn.create_function("current_schema", 0, lambda: "public")
         conn.create_function("current_setting", 1, _current_setting)
         conn.create_function("pg_encoding_to_char", 1, lambda _e: "UTF8")
+        # now() returns the timestamp storage form (int64 µs since the
+        # Unix epoch, UTC) so DEFAULT now() and INSERT ... now() land
+        # directly in the form the timestamp codecs read. A bare
+        # SELECT now() therefore surfaces as int8 - documented gap.
+        conn.create_function("now", 0,
+                             lambda: int(time.time() * 1000000))
+        conn.create_function("statement_timestamp", 0,
+                             lambda: int(time.time() * 1000000))
+        conn.create_function("transaction_timestamp", 0,
+                             lambda: int(time.time() * 1000000))
+        # gen_random_uuid() returns the uuid storage form (16 raw bytes).
+        conn.create_function("gen_random_uuid", 0,
+                             lambda: _uuid.uuid4().bytes)
         conn.create_function("to_regclass", 1,
                              lambda name: _to_regclass(conn, name))
         conn.create_function("split_part", 3, _split_part)

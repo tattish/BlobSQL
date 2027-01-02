@@ -17,6 +17,8 @@ Wire tests use the raw-socket PGClient helper; a dev-only pgjdbc
 integration run in WSL re-verifies the driver-level scenarios.
 """
 
+import datetime as dt
+import re
 import struct
 
 import pytest
@@ -57,8 +59,12 @@ def test_timestamp_parse_format_roundtrip():
 
 def test_timestamp_binary_wire_form():
     """PostgreSQL binary: int64 µs since 2000-01-01, big-endian."""
+    # Absolute anchor: 2000-01-01 00:00:00 UTC is 0 on the wire.
+    epoch_us = parse_timestamp_us("2000-01-01 00:00:00")
+    assert TIMESTAMP_CODEC.encode_binary(epoch_us) == b"\x00" * 8
+    assert TIMESTAMP_CODEC.decode_param(b"\x00" * 8, 1) == epoch_us
     us = parse_timestamp_us("2027-01-01 20:42:13.069")
-    pg_us = us + 946684800000000
+    pg_us = us - 946684800000000
     raw = struct.pack("!q", pg_us)
     assert TIMESTAMP_CODEC.decode_param(raw, 1) == us
     assert TIMESTAMP_CODEC.encode_binary(us) == raw
@@ -276,7 +282,7 @@ def test_timestamp_wire_roundtrip(served):
         assert decode_rows(cols, rows) == []
         # binary param: PostgreSQL int64 µs since 2000-01-01
         us = parse_timestamp_us("2027-06-01 12:00:00")
-        raw = struct.pack("!q", us + 946684800000000)
+        raw = struct.pack("!q", us - 946684800000000)
         _c2, _r2, tag = client.execute_extended(
             "INSERT INTO events VALUES ($1, $2, $3)",
             params=[2, raw, raw],
@@ -305,7 +311,7 @@ def test_timestamp_binary_copy(served):
         client.query("CREATE TABLE ts_copy (id integer, "
                      "happened timestamp)")
         us = parse_timestamp_us("2027-03-04 05:06:07.89")
-        raw = struct.pack("!q", us + 946684800000000)
+        raw = struct.pack("!q", us - 946684800000000)
         payload = _binary_copy_payload([(1, raw)])
         client.copy_simple(
             "COPY ts_copy (id, happened) FROM STDIN (FORMAT BINARY)",
@@ -385,3 +391,83 @@ def test_advisory_xact_lock_wire(served):
     finally:
         holder.close()
         contender.close()
+
+
+# -- wire: Flyway history-table DDL (DEFAULT now()) --------------------------------
+
+def test_flyway_history_table_ddl(served):
+    """Flyway's uc_schema_history DDL verbatim: quoted "public".
+    qualifier, varchar(N), TIMESTAMP NOT NULL DEFAULT now()."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        _c2, _r, tag = client.query(
+            'CREATE TABLE "public"."uc_schema_history" ('
+            ' "installed_rank" INT NOT NULL, "version" VARCHAR(50),'
+            ' "description" VARCHAR(200) NOT NULL, "type" VARCHAR(20) NOT NULL,'
+            ' "script" VARCHAR(1000) NOT NULL, "checksum" INTEGER,'
+            ' "installed_by" VARCHAR(100) NOT NULL,'
+            ' "installed_on" TIMESTAMP NOT NULL DEFAULT now(),'
+            ' "execution_time" INTEGER NOT NULL, "success" BOOLEAN NOT NULL)')
+        assert tag == "CREATE TABLE"
+        client.query(
+            'INSERT INTO "uc_schema_history" ("installed_rank", "version",'
+            ' "description", "type", "script", "checksum", "installed_by",'
+            ' "execution_time", "success") VALUES (1, NULL, "baseline",'
+            ' "BASELINE", "baseline", NULL, "uc", 0, 1)')
+        cols, rows, _tag = client.query(
+            'SELECT "installed_on", "success" FROM "uc_schema_history"')
+        (installed_on, success), = decode_rows(cols, rows)
+        # DEFAULT now() landed in the timestamp storage form and reads
+        # back through the timestamp codec as PostgreSQL text.
+        assert re.match(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}",
+                        installed_on), installed_on
+        assert success in (True, "t", 1)
+    finally:
+        client.close()
+
+
+# -- wire: binary result formats ----------------------------------------------------
+
+def test_binary_result_formats_wire(served):
+    """Bind may request binary results; encoders match PostgreSQL's
+    binary forms (int8/float8 big-endian, bool one byte, uuid 16 raw
+    bytes, timestamp int64 µs since 2000-01-01)."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        cols, rows, _tag = client.execute_extended(
+            "SELECT id, name, price FROM items ORDER BY id",
+            result_fmts=[1])
+        oids = [oid for _n, oid in cols]
+        assert oids == [20, 25, 701], oids  # int8, text, float8
+        row1, row2 = rows
+        assert row1[0] == struct.pack("!q", 1)
+        assert row1[1] == b"apple"
+        assert row1[2] == struct.pack("!d", 1.5)
+        assert row2[0] == struct.pack("!q", 2)
+        # bool, uuid and timestamp columns through their codecs
+        client.query("CREATE TABLE bin_types (b BOOLEAN, u UUID, "
+                     "ts TIMESTAMP)")
+        client.query(
+            "INSERT INTO bin_types VALUES (1, "
+            "'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', "
+            "'2024-01-15 10:30:00')")
+        cols, rows, _tag = client.execute_extended(
+            "SELECT b, u, ts FROM bin_types", result_fmts=[1])
+        b, u, ts = rows[0]
+        assert b == b"\x01"
+        assert u == bytes.fromhex("a0eebc999c0b4ef8bb6d6bb9bd380a11")
+        # 2024-01-15 10:30:00 UTC in µs since 2000-01-01
+        expect_us = int((dt.datetime(2024, 1, 15, 10, 30)
+                         - dt.datetime(2000, 1, 1)).total_seconds()
+                        * 1000000)
+        assert ts == struct.pack("!q", expect_us)
+        # numeric binary is refused loudly, not silently misencoded
+        client.query("CREATE TABLE num_types (n NUMERIC)")
+        client.query("INSERT INTO num_types VALUES (1.5)")
+        with pytest.raises(PgError):
+            client.execute_extended("SELECT n FROM num_types",
+                                    result_fmts=[1])
+    finally:
+        client.close()

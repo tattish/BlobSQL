@@ -279,20 +279,23 @@ def _make_timestamp_codec(with_tz: bool) -> Codec:
     def decode_param(raw: bytes, fmt: int) -> int:
         if fmt == 0:  # text
             return parse_timestamp_us(raw.decode("utf-8", "replace"))
-        # binary: PostgreSQL int64 µs since 2000-01-01, big-endian
+        # binary: PostgreSQL int64 µs since 2000-01-01, big-endian.
+        # storage is µs since 1970-01-01, so the PG-epoch offset is
+        # ADDED on the way in (wire 0 = 2000-01-01 = offset in Unix µs).
         if len(raw) != 8:
             raise InvalidBinaryRepresentation(
                 f"invalid binary representation for type {typename}: "
                 f"{len(raw)} bytes (expected 8)")
-        return struct.unpack("!q", raw)[0] - _PG_EPOCH_OFFSET_US
+        return struct.unpack("!q", raw)[0] + _PG_EPOCH_OFFSET_US
 
     def encode_text(value) -> bytes:
         return format_timestamp_us(
             parse_timestamp_us(value), with_tz).encode("ascii")
 
     def encode_binary(value) -> bytes:
+        # storage (Unix µs) -> wire (µs since 2000-01-01): subtract
         return struct.pack(
-            "!q", parse_timestamp_us(value) + _PG_EPOCH_OFFSET_US)
+            "!q", parse_timestamp_us(value) - _PG_EPOCH_OFFSET_US)
 
     return Codec(decode_param=decode_param, encode_text=encode_text,
                  encode_binary=encode_binary)
