@@ -216,6 +216,19 @@ def test_set_benign_gucs_and_tx_characteristics(served):
         client.close()
 
 
+def test_character_length_function(served):
+    """Hibernate's PostgreSQL dialect calls length() by its SQL-standard
+    name character_length(); blobsql registers it as an alias."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        cols, rows, _tag = client.query(
+            "select character_length('abc'), character_length(NULL)")
+        assert decode_rows(cols, rows) == [[3, None]]
+    finally:
+        client.close()
+
+
 def test_lock_timeout_guc(served):
     """lock_timeout maps to the write-lease wait (55P03 on expiry)."""
     _c, port, _snap = served

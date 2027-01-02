@@ -1772,6 +1772,10 @@ class Backend:
         conn.create_function("to_regclass", 1,
                              lambda name: _to_regclass(conn, name))
         conn.create_function("split_part", 3, _split_part)
+        # Hibernate's PostgreSQL dialect calls length() by its SQL-standard
+        # name character_length(); SQLite only knows length().
+        conn.create_function("character_length", 1,
+                             lambda s: None if s is None else len(s))
         # Array SQL functions (array_length, array_append, pg_arr_contains,
         # arr_json, ...). Lazy import: arraysql imports this module.
         from .arraysql import register_array_functions
