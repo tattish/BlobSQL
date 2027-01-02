@@ -122,6 +122,15 @@ _NAME_TABLE: dict[str, int] = {name: oid for oid, (name, _a) in
 # -- statement shape matching ---------------------------------------------------
 
 _MATCHERS: list[tuple[str, re.Pattern]] = [
+    # Flyway's bare-keyword catalog/schema probes (no parens, so SQLite
+    # reads them as column references and fails).
+    ("current_catalog",
+     re.compile(r"^\s*select\s+current_catalog\s*;?\s*$", re.I)),
+    ("current_schema_bare",
+     re.compile(r"^\s*select\s+current_schema\s*;?\s*$", re.I)),
+    ("current_user_bare",
+     re.compile(r"^\s*select\s+(current_user|session_user|user)\s*;?\s*$",
+                re.I)),
     ("advisory_try", re.compile(r"pg_try_advisory_lock\s*\(", re.I)),
     ("advisory_unlock", re.compile(r"pg_advisory_unlock\s*\(", re.I)),
     ("advisory_lock_from", re.compile(r"from\s+pg_advisory_lock\s*\(", re.I)),
@@ -146,16 +155,20 @@ _MATCHERS: list[tuple[str, re.Pattern]] = [
     ("taken_names",
      re.compile(r"left\s+join\s+pg_index\s+x\s+on\s+x\.indexrelid", re.I)),
     ("constraint_keys", re.compile(r"connamespace", re.I)),
-    ("tables", re.compile(r"as\s+table_type\b", re.I)),
+    # Alias markers tolerate pgjdbc 42.7.14's quoted aliases
+    # (AS "TABLE_TYPE") as well as 42.7.4's bare ones (AS TABLE_TYPE).
+    ("tables", re.compile(r"as\s+\"?table_type\"?", re.I)),
     ("columns", re.compile(r"pg_attrdef", re.I)),
-    # getPrimaryKeys (and getPrimaryUniqueKeys) combine _pg_expandarray
-    # with indisprimary; getIndexInfo uses _pg_expandarray alone.
+    # getPrimaryKeys combines _pg_expandarray with indisprimary (42.7.4,
+    # pg_index based) or contype = 'p' (42.7.14, pg_constraint based);
+    # getIndexInfo uses _pg_expandarray alone.
     ("primary_keys",
-     re.compile(r"(?s)(?:_pg_expandarray.*indisprimary"
-                r"|indisprimary.*_pg_expandarray)", re.I)),
-    ("index_info", re.compile(r"as\s+non_unique\b", re.I)),
-    ("imported_keys", re.compile(r"as\s+pktable_cat\b", re.I)),
-    ("schemas", re.compile(r"as\s+table_catalog\b", re.I)),
+     re.compile(r"(?s)(?:_pg_expandarray.*(?:indisprimary|contype\s*=\s*'p')"
+                r"|(?:indisprimary|contype\s*=\s*'p').*_pg_expandarray)",
+                re.I)),
+    ("index_info", re.compile(r"as\s+\"?non_unique\"?", re.I)),
+    ("imported_keys", re.compile(r"as\s+\"?pktable_cat\"?", re.I)),
+    ("schemas", re.compile(r"as\s+\"?table_catalog\"?", re.I)),
     ("catalogs", re.compile(r"datallowconn", re.I)),
 ]
 
@@ -336,14 +349,37 @@ def _pk_name(table: _Table) -> str:
 
 
 # -- pattern extraction -----------------------------------------------------------
+#
+# pgjdbc 42.7.4 embeds patterns as escaped literals; 42.7.14 binds them
+# as parameters (LIKE ? / = ?) in SQL text order. This extractor walks
+# the pattern predicates in order and resolves either form, consuming
+# params sequentially for the '?' form.
 
-_LIT = r"'((?:[^']|'')*)'"
+_PATTERN_RE = re.compile(
+    r"(n\.nspname|pkn\.nspname|fkn\.nspname|c\.relname|ct\.relname"
+    r"|pkc\.relname|fkc\.relname|attname|nspname)"
+    r"\s*(LIKE|=)\s*(\?|'(?:[^']|'')*')", re.I)
 
 
-def _find_lit(sql: str, prefix: str) -> str | None:
-    """The string literal following a regex prefix (''-unescaped)."""
-    m = re.search(prefix + r"\s*" + _LIT, sql, re.I | re.S)
-    return m.group(1).replace("''", "'") if m else None
+def _extract_patterns(sql: str, params: list) -> dict[str, tuple[str, object]]:
+    """Map column expression -> (op, value) for the pattern predicates.
+
+    Later occurrences of the same column overwrite earlier ones (each
+    metadata query filters each column at most once).
+    """
+    out: dict[str, tuple[str, object]] = {}
+    pi = 0
+    for m in _PATTERN_RE.finditer(sql):
+        col = m.group(1).lower()
+        op = m.group(2).upper()
+        raw = m.group(3)
+        if raw == "?":
+            value = params[pi] if pi < len(params) else None
+            pi += 1
+        else:
+            value = raw[1:-1].replace("''", "'")
+        out[col] = (op, value)
+    return out
 
 
 def _like_regex(pattern: str) -> re.Pattern:
@@ -442,19 +478,27 @@ def answer(kind: str, conn, sql: str, params: list, catalog: str, holder
     """Answer an intercepted statement: (columns, rows, column OIDs)."""
     if kind.startswith("advisory"):
         return _answer_advisory(kind, sql, holder)
+    if kind == "current_catalog":
+        return (["current_catalog"], [(catalog,)], [25])
+    if kind == "current_schema_bare":
+        return (["current_schema"], [("public",)], [25])
+    if kind == "current_user_bare":
+        # Flyway's user probe; the holder is the wire ConnectionState.
+        user = getattr(holder, "user", None) or "postgres"
+        return (["current_user"], [(user,)], [25])
     model = _build_model(conn)
     if kind == "tables":
-        return _answer_tables(model, sql)
+        return _answer_tables(model, sql, params, catalog)
     if kind == "columns":
-        return _answer_columns(model, sql)
+        return _answer_columns(model, sql, params)
     if kind == "primary_keys":
-        return _answer_primary_keys(model, sql)
+        return _answer_primary_keys(model, sql, params, catalog)
     if kind == "index_info":
-        return _answer_index_info(model, sql)
+        return _answer_index_info(model, sql, params, catalog)
     if kind == "imported_keys":
-        return _answer_imported_keys(model, sql)
+        return _answer_imported_keys(model, sql, params, catalog)
     if kind == "schemas":
-        return _answer_schemas(sql)
+        return _answer_schemas(sql, params, catalog)
     if kind == "catalogs":
         return (["TABLE_CAT"], [(catalog,)], [25])
     if kind == "checks":
@@ -496,9 +540,17 @@ def _answer_advisory(kind: str, sql: str, holder):
     return (["pg_advisory_lock"], [(None,)], [25])
 
 
-def _answer_tables(model: _Model, sql: str):
-    schema_pat = _find_lit(sql, r"n\.nspname\s+LIKE")
-    table_pat = _find_lit(sql, r"c\.relname\s+LIKE")
+def _pat(patterns: dict, col: str) -> tuple[str, object] | None:
+    """The (op, value) captured for a column expression, if present."""
+    return patterns.get(col)
+
+
+def _answer_tables(model: _Model, sql: str, params: list, catalog: str):
+    patterns = _extract_patterns(sql, params)
+    schema = _pat(patterns, "n.nspname")
+    table = _pat(patterns, "c.relname")
+    schema_pat = schema[1] if schema and schema[0] == "LIKE" else None
+    table_pat = table[1] if table and table[0] == "LIKE" else None
     relkinds: set[str] | None = None
     m = re.search(r"and\s*\(false", sql, re.I)
     if m:
@@ -517,7 +569,8 @@ def _answer_tables(model: _Model, sql: str):
         if relkinds is not None and t.relkind not in relkinds:
             continue
         ttype = "VIEW" if t.relkind == "v" else "TABLE"
-        rows.append((None, "public", t.name, ttype, None, "", "", "", "", ""))
+        rows.append((catalog, "public", t.name, ttype, None,
+                     "", "", "", "", ""))
     rows.sort(key=lambda r: (r[3], r[1], r[2]))
     columns = ["TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE",
                "REMARKS", "TYPE_CAT", "TYPE_SCHEM", "TYPE_NAME",
@@ -525,10 +578,14 @@ def _answer_tables(model: _Model, sql: str):
     return columns, rows, [25] * len(columns)
 
 
-def _answer_columns(model: _Model, sql: str):
-    schema_pat = _find_lit(sql, r"n\.nspname\s+LIKE")
-    table_pat = _find_lit(sql, r"c\.relname\s+LIKE")
-    col_pat = _find_lit(sql, r"\battname\s+LIKE")
+def _answer_columns(model: _Model, sql: str, params: list):
+    patterns = _extract_patterns(sql, params)
+    schema = _pat(patterns, "n.nspname")
+    table = _pat(patterns, "c.relname")
+    column = _pat(patterns, "attname")
+    schema_pat = schema[1] if schema and schema[0] == "LIKE" else None
+    table_pat = table[1] if table and table[0] == "LIKE" else None
+    col_pat = column[1] if column and column[0] == "LIKE" else None
     rows = []
     for t in model.tables.values():
         if not _like(schema_pat, "public") or not _like(table_pat, t.name):
@@ -548,14 +605,18 @@ def _answer_columns(model: _Model, sql: str):
     return columns, rows, oids
 
 
-def _answer_primary_keys(model: _Model, sql: str):
-    schema = _find_lit(sql, r"n\.nspname\s*=")
-    table = _find_lit(sql, r"ct\.relname\s*=")
+def _answer_primary_keys(model: _Model, sql: str, params: list,
+                         catalog: str):
+    patterns = _extract_patterns(sql, params)
+    schema = _pat(patterns, "n.nspname")
+    table = _pat(patterns, "ct.relname")
+    schema_val = schema[1] if schema else None
+    table_val = table[1] if table else None
     rows = []
     for t in model.tables.values():
-        if schema and schema != "public":
+        if schema_val and schema_val != "public":
             continue
-        if table and t.name != table:
+        if table_val and t.name != table_val:
             continue
         pk_cols = sorted((c for c in t.cols if c.pk_seq),
                          key=lambda c: c.pk_seq)
@@ -563,61 +624,72 @@ def _answer_primary_keys(model: _Model, sql: str):
             continue
         name = _pk_name(t)
         for c in pk_cols:
-            rows.append((None, "public", t.name, c.name, c.pk_seq, name))
+            rows.append((catalog, "public", t.name, c.name, c.pk_seq, name))
     rows.sort(key=lambda r: (r[2], r[5], r[4]))
     return (["TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "COLUMN_NAME",
              "KEY_SEQ", "PK_NAME"], rows, [25, 25, 25, 25, 23, 25])
 
 
-def _answer_index_info(model: _Model, sql: str):
-    schema = _find_lit(sql, r"n\.nspname\s*=")
-    table = _find_lit(sql, r"ct\.relname\s*=")
+def _answer_index_info(model: _Model, sql: str, params: list,
+                       catalog: str):
+    patterns = _extract_patterns(sql, params)
+    schema = _pat(patterns, "n.nspname")
+    table = _pat(patterns, "ct.relname")
+    schema_val = schema[1] if schema else None
+    table_val = table[1] if table else None
     unique_only = bool(re.search(r"and\s+i\.indisunique\b", sql, re.I))
     rows = []
     for ix in model.indexes:
-        if schema and schema != "public":
+        if schema_val and schema_val != "public":
             continue
-        if table and ix.table != table:
+        if table_val and ix.table != table_val:
             continue
         if unique_only and not ix.unique:
             continue
         for pos, col in enumerate(ix.cols, start=1):
-            rows.append((None, "public", ix.table, not ix.unique, None,
-                         ix.pg_name, 3, pos, col, "A", 0, 0, None))
+            rows.append((catalog, "public", ix.table, not ix.unique, None,
+                         ix.pg_name, 3, pos, col, "A", 0, 0, None, None))
     rows.sort(key=lambda r: (r[3], r[6], r[5], r[7]))
+    # 14 columns: pgjdbc 42.7.14 added REMARKS; 42.7.4 readers ignore it.
     columns = ["TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "NON_UNIQUE",
                "INDEX_QUALIFIER", "INDEX_NAME", "TYPE", "ORDINAL_POSITION",
                "COLUMN_NAME", "ASC_OR_DESC", "CARDINALITY", "PAGES",
-               "FILTER_CONDITION"]
-    oids = [25, 25, 25, 16, 25, 25, 23, 23, 25, 25, 20, 23, 25]
+               "FILTER_CONDITION", "REMARKS"]
+    oids = [25, 25, 25, 16, 25, 25, 23, 23, 25, 25, 20, 23, 25, 25]
     return columns, rows, oids
 
 
-def _answer_imported_keys(model: _Model, sql: str):
-    pk_schema = _find_lit(sql, r"pkn\.nspname\s*=")
-    fk_schema = _find_lit(sql, r"fkn\.nspname\s*=")
-    pk_table = _find_lit(sql, r"pkc\.relname\s*=")
-    fk_table = _find_lit(sql, r"fkc\.relname\s*=")
+def _answer_imported_keys(model: _Model, sql: str, params: list,
+                          catalog: str):
+    patterns = _extract_patterns(sql, params)
+    pk_schema = _pat(patterns, "pkn.nspname")
+    fk_schema = _pat(patterns, "fkn.nspname")
+    pk_table = _pat(patterns, "pkc.relname")
+    fk_table = _pat(patterns, "fkc.relname")
+    pk_schema_val = pk_schema[1] if pk_schema else None
+    fk_schema_val = fk_schema[1] if fk_schema else None
+    pk_table_val = pk_table[1] if pk_table else None
+    fk_table_val = fk_table[1] if fk_table else None
     rows = []
     for fk in model.fks:
-        if pk_schema and pk_schema != "public":
+        if pk_schema_val and pk_schema_val != "public":
             continue
-        if fk_schema and fk_schema != "public":
+        if fk_schema_val and fk_schema_val != "public":
             continue
-        if fk_table and fk.table != fk_table:
+        if fk_table_val and fk.table != fk_table_val:
             continue
-        if pk_table and fk.ref_table != pk_table:
+        if pk_table_val and fk.ref_table != pk_table_val:
             continue
         parent = model.tables.get(fk.ref_table)
         pk_name = _pk_name(parent) if parent else f"{fk.ref_table}_pkey"
         for i, col in enumerate(fk.cols, start=1):
             ref_col = fk.ref_cols[i - 1] if i - 1 < len(fk.ref_cols) else None
-            rows.append((None, "public", fk.ref_table, ref_col, None,
+            rows.append((catalog, "public", fk.ref_table, ref_col, catalog,
                          "public", fk.table, col, i,
                          _RULE_MAP.get(fk.on_update.upper(), 3),
                          _RULE_MAP.get(fk.on_delete.upper(), 3),
                          fk.name, pk_name, 7))
-    if pk_table:
+    if pk_table_val:
         rows.sort(key=lambda r: (r[5], r[6], r[11], r[8]))
     else:
         rows.sort(key=lambda r: (r[1], r[2], r[11], r[8]))
@@ -629,9 +701,11 @@ def _answer_imported_keys(model: _Model, sql: str):
     return columns, rows, oids
 
 
-def _answer_schemas(sql: str):
-    pattern = _find_lit(sql, r"nspname\s+LIKE")
-    rows = [("public", None)] if _like(pattern, "public") else []
+def _answer_schemas(sql: str, params: list, catalog: str):
+    patterns = _extract_patterns(sql, params)
+    schema = _pat(patterns, "nspname")
+    pattern = schema[1] if schema and schema[0] == "LIKE" else None
+    rows = [("public", catalog)] if _like(pattern, "public") else []
     return (["TABLE_SCHEM", "TABLE_CATALOG"], rows, [25, 25])
 
 

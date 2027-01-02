@@ -783,6 +783,58 @@ def test_pg_class_attribute_join_unqualified(served):
         client.close()
 
 
+# Flyway's schema-emptiness probe (Unity Catalog --upgrade-schema): UNION of
+# pg_class / pg_type / pg_proc branches, extension membership via pg_depend.
+# ($n placeholders: pgjdbc binds the schema name three times.)
+_FLYWAY_EMPTY_PROBE = (
+    "SELECT EXISTS ("
+    "SELECT c.oid FROM pg_catalog.pg_class c "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+    "LEFT JOIN pg_catalog.pg_depend d ON d.objid = c.oid AND d.deptype = 'e' "
+    "WHERE n.nspname = $1 AND d.objid IS NULL "
+    "AND c.relkind IN ('r','v','S','t') "
+    "UNION ALL "
+    "SELECT t.oid FROM pg_catalog.pg_type t "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace "
+    "LEFT JOIN pg_catalog.pg_depend d ON d.objid = t.oid AND d.deptype = 'e' "
+    "WHERE n.nspname = $2 AND d.objid IS NULL "
+    "AND t.typcategory NOT IN ('A','C') "
+    "UNION ALL "
+    "SELECT p.oid FROM pg_catalog.pg_proc p "
+    "JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace "
+    "LEFT JOIN pg_catalog.pg_depend d ON d.objid = p.oid AND d.deptype = 'e' "
+    "WHERE n.nspname = $3 AND d.objid IS NULL)")
+
+
+def test_flyway_schema_empty_probe(served):
+    """The probe is true while tables exist, false on an empty schema;
+    composite/array types of user tables never count as content."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        params = ["public", "public", "public"]
+        # seeded fixture has the items table
+        _cols, rows, _tag = client.execute_extended(_FLYWAY_EMPTY_PROBE,
+                                                    params)
+        assert decode_rows(_cols, rows) == [[True]]
+        client.query("DROP TABLE items")
+        _cols, rows, _tag = client.execute_extended(_FLYWAY_EMPTY_PROBE,
+                                                    params)
+        assert decode_rows(_cols, rows) == [[False]]
+        client.query("CREATE TABLE probe_target (id int8, tag text)")
+        _cols, rows, _tag = client.execute_extended(_FLYWAY_EMPTY_PROBE,
+                                                    params)
+        assert decode_rows(_cols, rows) == [[True]]
+        # Flyway's rds_superuser probe over unqualified pg_roles
+        _cols, rows, _tag = client.query(
+            "SELECT rolname FROM pg_roles WHERE rolname ILIKE 'rds_superuser'")
+        assert decode_rows(_cols, rows) == []
+        _cols, rows, _tag = client.query("SELECT rolname FROM pg_roles")
+        assert decode_rows(_cols, rows) == [["test"]]
+    finally:
+        client.close()
+
+
 # -- COPY TO STDOUT -----------------------------------------------------------------
 
 def test_copy_to_stdout_text(served):

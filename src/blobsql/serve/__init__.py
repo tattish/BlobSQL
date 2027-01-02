@@ -215,6 +215,11 @@ _RESET_GUC_RE = re.compile(r"^\s*RESET\s+(.+?)\s*;?\s*$", re.I | re.S)
 _SET_TX_CHAR_RE = re.compile(
     r"^\s*SET\s+(?:SESSION\s+)?CHARACTERISTICS\s+AS\s+TRANSACTION\b",
     re.I | re.S)
+# Flyway's user probe: SET ROLE 'name' / SET SESSION AUTHORIZATION 'name'
+# (and RESET ROLE). Trust auth has no roles; accepted as no-ops.
+_SET_ROLE_RE = re.compile(
+    r"^\s*SET\s+(?:(?:SESSION|LOCAL)\s+)?(?:ROLE|SESSION\s+AUTHORIZATION)\b",
+    re.I | re.S)
 
 # SHOW answers for GUCs blobsql does not track but JDBC clients read.
 # synchronous_commit is handled separately (it drives write consistency).
@@ -1162,6 +1167,10 @@ class Backend:
         if keyword == "RESET":
             m = _RESET_GUC_RE.match(sql)
             name = _guc_name(m.group(1)) if m else ""
+            if name in ("role", "session_authorization"):
+                # RESET ROLE / RESET SESSION AUTHORIZATION: trust auth
+                # has no roles; no-op like SET ROLE.
+                return Result(tag="RESET", keyword=keyword)
             if name == "synchronous_commit":
                 default = "remote_apply" if self.wal_sync else "on"
                 if state.in_tx:
@@ -1175,6 +1184,11 @@ class Backend:
         if _SET_TX_CHAR_RE.match(sql):
             # SET [SESSION] CHARACTERISTICS AS TRANSACTION ...: blobsql
             # is always read committed; accepted as a no-op.
+            return Result(tag="SET", keyword=keyword)
+        if _SET_ROLE_RE.match(sql):
+            # SET ROLE 'name' / SET SESSION AUTHORIZATION: Flyway's
+            # user-probe dance. blobsql is trust auth with no roles;
+            # accepted as a no-op.
             return Result(tag="SET", keyword=keyword)
         m = _SET_GUC_RE.match(sql)
         if not m:
@@ -1635,13 +1649,14 @@ class Backend:
         r"\b(?:information_schema|pg_catalog)\s*\."
         r"|\b(?:pg_namespace|pg_class|pg_attribute|pg_type|pg_description"
         r"|pg_constraint|pg_indexes|pg_settings|pg_database|pg_tables"
-        r"|pg_roles|pg_enum)\b", re.I)
+        r"|pg_roles|pg_enum|pg_depend|pg_proc)\b", re.I)
 
     # Unqualified catalog names aliased through TEMP views onto the attached
     # pg_catalog database (TEMP views may reference attached databases).
     _UNQUALIFIED_VIEWS = ("pg_namespace", "pg_class", "pg_attribute", "pg_type",
                           "pg_description", "pg_constraint", "pg_indexes",
-                          "pg_settings", "pg_database", "pg_tables", "pg_enum")
+                          "pg_settings", "pg_database", "pg_tables", "pg_enum",
+                          "pg_roles", "pg_depend", "pg_proc")
 
     # Base types: (oid, typname) with PostgreSQL's conventional OIDs.
     # Array types use PG's "_"-prefixed typname convention. The first
@@ -1731,7 +1746,8 @@ class Backend:
                     "pg_catalog.pg_attribute", "pg_catalog.pg_type",
                     "pg_catalog.pg_description", "pg_catalog.pg_constraint",
                     "pg_catalog.pg_indexes", "pg_catalog.pg_settings",
-                    "pg_catalog.pg_enum"):
+                    "pg_catalog.pg_enum", "pg_catalog.pg_roles",
+                    "pg_catalog.pg_depend", "pg_catalog.pg_proc"):
             conn.execute(f"DROP TABLE IF EXISTS {tbl}")
         for view in self._UNQUALIFIED_VIEWS:
             conn.execute(f"DROP VIEW IF EXISTS {quote_ident(view)}")
@@ -1766,7 +1782,7 @@ class Backend:
         conn.execute(
             "CREATE TABLE pg_catalog.pg_type (oid INTEGER, typname TEXT, "
             "typnamespace INTEGER, typrelid INTEGER, typtype TEXT, "
-            "typlen INTEGER)")
+            "typlen INTEGER, typcategory TEXT)")
         conn.execute(
             "CREATE TABLE pg_catalog.pg_description (objoid INTEGER, "
             "objsubid INTEGER, description TEXT)")
@@ -1781,6 +1797,17 @@ class Backend:
         conn.execute(
             "CREATE TABLE pg_catalog.pg_enum (oid INTEGER, enumtypid INTEGER, "
             "enumlabel TEXT, enumsortorder INTEGER)")
+        # Flyway's schema-emptiness probe LEFT JOINs pg_depend (extension
+        # membership) and UNIONs pg_proc (functions); both stay empty -
+        # blobsql has no extensions and no stored functions. pg_roles
+        # carries the connecting user (Flyway's rds_superuser probe).
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_depend (objid INTEGER, deptype TEXT)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_proc (oid INTEGER, proname TEXT, "
+            "pronamespace INTEGER)")
+        conn.execute(
+            "CREATE TABLE pg_catalog.pg_roles (oid INTEGER, rolname TEXT)")
 
         objects = conn.execute(
             "SELECT name, type, tbl_name FROM main.sqlite_master "
@@ -1793,10 +1820,18 @@ class Backend:
         tables_rows, columns_rows, pg_tables_rows = [], [], []
         class_rows, attribute_rows, type_rows, index_rows = [], [], [], []
         # typlen feeds pgjdbc's getMaxNameLength (name -> 64); the 'name'
-        # type row itself is required by the same query.
-        type_rows.extend((oid, name, 2, 0, "b", self._PG_TYPLEN.get(name, -1))
+        # type row itself is required by the same query. typcategory feeds
+        # Flyway's schema-emptiness probe: composites ('C') and arrays ('A')
+        # of user tables do not count as schema content, as in PostgreSQL.
+        def _typcategory(typtype: str, typname: str) -> str:
+            if typtype == "c":
+                return "C"
+            return "A" if typname.startswith("_") else "B"
+
+        type_rows.extend((oid, name, 2, 0, "b", self._PG_TYPLEN.get(name, -1),
+                          _typcategory("b", name))
                          for oid, name in self._BASE_TYPES)
-        type_rows.append((19, "name", 2, 0, "b", 64))
+        type_rows.append((19, "name", 2, 0, "b", 64, "B"))
         for i, (name, obj_type) in enumerate(tables):
             table_oid = 100 + i
             relkind = "v" if obj_type == "view" else "r"
@@ -1806,7 +1841,7 @@ class Backend:
             if obj_type == "table":
                 pg_tables_rows.append(("public", name, ""))
             # composite row type for the table (pg_type.typtype = 'c')
-            type_rows.append((10000 + i, name, 1, table_oid, "c", -1))
+            type_rows.append((10000 + i, name, 1, table_oid, "c", -1, "C"))
             for pos, col in enumerate(
                     conn.execute(
                         f"PRAGMA main.table_info({quote_ident(name)})"
@@ -1851,8 +1886,10 @@ class Backend:
             "INSERT INTO pg_catalog.pg_attribute VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             attribute_rows)
         conn.executemany(
-            "INSERT INTO pg_catalog.pg_type VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO pg_catalog.pg_type VALUES (?, ?, ?, ?, ?, ?, ?)",
             type_rows)
+        conn.execute("INSERT INTO pg_catalog.pg_roles VALUES (1, ?)",
+                     (state.user or "postgres",))
         conn.executemany(
             "INSERT INTO pg_catalog.pg_indexes VALUES (?, ?, ?)", index_rows)
         # pgjdbc's getMaxIndexKeys reads max_index_keys from pg_settings.

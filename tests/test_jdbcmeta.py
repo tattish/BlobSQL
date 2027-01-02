@@ -384,7 +384,25 @@ def test_answer_tables(uc_conn):
     # types filter relkind='r' keeps tables; LIKE 'uc_%' keeps uc_ tables.
     assert names == {"uc_tables", "uc_columns", "uc_credentials"}
     assert all(r[3] == "TABLE" for r in rows)
-    assert all(r[0] is None and r[1] == "public" for r in rows)
+    # 42.7.14 selects current_database() AS TABLE_CAT; 42.7.4 used NULL.
+    assert all(r[0] == "db" and r[1] == "public" for r in rows)
+
+
+def test_answer_tables_42714_params(uc_conn):
+    # pgjdbc 42.7.14 shape: quoted aliases, patterns as bind params.
+    sql = ("SELECT current_database() AS \"TABLE_CAT\", n.nspname AS "
+           "\"TABLE_SCHEM\", c.relname AS \"TABLE_NAME\", CASE c.relkind "
+           "WHEN 'r' THEN 'TABLE' WHEN 'v' THEN 'VIEW' ELSE NULL END "
+           "AS \"TABLE_TYPE\", d.description AS \"REMARKS\" FROM "
+           "pg_catalog.pg_namespace n, pg_catalog.pg_class c WHERE "
+           "c.relnamespace = n.oid AND n.nspname LIKE ? AND c.relname "
+           "LIKE ? AND (false  OR ( c.relkind = 'r' )) "
+           "ORDER BY \"TABLE_TYPE\",\"TABLE_SCHEM\",\"TABLE_NAME\"")
+    cols, rows, oids = jdbcmeta.answer("tables", uc_conn, sql,
+                                       ["public", "uc\\_%"], "db", None)
+    assert jdbcmeta.match(sql) == "tables"
+    names = {r[2] for r in rows}
+    assert names == {"uc_tables", "uc_columns", "uc_credentials"}
 
 
 def test_answer_columns(uc_conn):
@@ -411,8 +429,33 @@ def test_answer_primary_keys(uc_conn):
                                        GET_PRIMARY_KEYS_SQL, [], "db", None)
     assert cols == ["TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME",
                     "COLUMN_NAME", "KEY_SEQ", "PK_NAME"]
-    assert rows == [(None, "public", "uc_tables", "id", 1,
+    assert rows == [("db", "public", "uc_tables", "id", 1,
                      "uc_tables_pkey")]
+
+
+def test_answer_primary_keys_42714(uc_conn):
+    # 42.7.14 shape: pg_constraint based, quoted aliases, bind params.
+    sql = ("SELECT result.TABLE_CAT AS \"TABLE_CAT\", result.TABLE_SCHEM "
+           "AS \"TABLE_SCHEM\", result.TABLE_NAME AS \"TABLE_NAME\", "
+           "result.COLUMN_NAME AS \"COLUMN_NAME\", result.KEY_SEQ AS "
+           "\"KEY_SEQ\", result.PK_NAME AS \"PK_NAME\" FROM (SELECT "
+           "current_database() AS TABLE_CAT, n.nspname AS TABLE_SCHEM, "
+           "ct.relname AS TABLE_NAME, a.attname AS COLUMN_NAME, "
+           "(information_schema._pg_expandarray(con.conkey)).n AS KEY_SEQ, "
+           "con.conname AS PK_NAME, "
+           "information_schema._pg_expandarray(con.conkey) AS KEYS, "
+           "a.attnum AS A_ATTNUM FROM pg_catalog.pg_constraint con JOIN "
+           "pg_catalog.pg_class ct ON (con.conrelid = ct.oid) JOIN "
+           "pg_catalog.pg_namespace n ON (ct.relnamespace = n.oid) JOIN "
+           "pg_catalog.pg_attribute a ON (a.attrelid = ct.oid) WHERE "
+           "con.contype = 'p' AND n.nspname = ? AND ct.relname = ? ) "
+           "result where result.A_ATTNUM = (result.KEYS).x ORDER BY "
+           "result.table_name, result.pk_name, result.key_seq")
+    assert jdbcmeta.match(sql) == "primary_keys"
+    cols, rows, oids = jdbcmeta.answer("primary_keys", uc_conn, sql,
+                                       ["public", "uc_columns"], "db", None)
+    assert rows == [("db", "public", "uc_columns", "id", 1,
+                     "uc_columns_pkey")]
 
 
 def test_answer_index_info(uc_conn):
@@ -447,6 +490,7 @@ def test_answer_imported_keys(uc_conn):
     assert cols[0] == "PKTABLE_CAT" and cols[13] == "DEFERRABILITY"
     assert len(rows) == 1
     row = rows[0]
+    assert row[0] == "db" and row[4] == "db"   # *_TABLE_CAT = catalog
     assert row[2] == "uc_tables"          # PKTABLE_NAME
     assert row[3] == "id"                 # PKCOLUMN_NAME (parent PK)
     assert row[6] == "uc_columns"         # FKTABLE_NAME
@@ -535,7 +579,7 @@ def test_answer_oid_by_typename(uc_conn):
 def test_answer_schemas_and_catalogs(uc_conn):
     cols, rows, oids = jdbcmeta.answer("schemas", uc_conn, GET_SCHEMAS_SQL,
                                        [], "db", None)
-    assert rows == [("public", None)]
+    assert rows == [("public", "db")]
     cols, rows, oids = jdbcmeta.answer("catalogs", uc_conn, GET_CATALOGS_SQL,
                                        [], "mydb", None)
     assert rows == [("mydb",)]

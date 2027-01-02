@@ -155,6 +155,11 @@ def test_set_benign_gucs_and_tx_characteristics(served):
             "SET SESSION CHARACTERISTICS AS TRANSACTION "
             "ISOLATION LEVEL READ COMMITTED")
         assert tag == "SET"
+        # Flyway's user probe: SET ROLE / SET SESSION AUTHORIZATION no-ops
+        for stmt in ("SET ROLE 'uc'", "SET SESSION AUTHORIZATION 'uc'",
+                     "SET LOCAL ROLE uc", "RESET ROLE"):
+            _c2, _r, tag = client.query(stmt)
+            assert tag in ("SET", "RESET"), stmt
         # timeout GUCs stay refused (silently not enforcing would mislead)
         with pytest.raises(PgError):
             client.query("SET statement_timeout = 5000")
