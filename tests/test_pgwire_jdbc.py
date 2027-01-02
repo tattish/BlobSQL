@@ -216,6 +216,40 @@ def test_set_benign_gucs_and_tx_characteristics(served):
         client.close()
 
 
+def test_lock_timeout_guc(served):
+    """lock_timeout maps to the write-lease wait (55P03 on expiry)."""
+    _c, port, _snap = served
+    client = PGClient(port)
+    try:
+        # UC/Hibernate shape: SET LOCAL inside a transaction
+        client.query("BEGIN")
+        _c2, _r, tag = client.query("SET LOCAL lock_timeout = '2s'")
+        assert tag == "SET"
+        cols, rows, _tag = client.query("SHOW lock_timeout")
+        assert decode_rows(cols, rows) == [["2s"]]
+        client.query("COMMIT")
+        # transaction-scoped value is gone after COMMIT
+        cols, rows, _tag = client.query("SHOW lock_timeout")
+        assert decode_rows(cols, rows) == [["60s"]]
+        # session scope, unit parsing, bare number = milliseconds
+        client.query("SET lock_timeout = '1500ms'")
+        cols, rows, _tag = client.query("SHOW lock_timeout")
+        assert decode_rows(cols, rows) == [["1500ms"]]
+        client.query("SET lock_timeout = 2000")
+        cols, rows, _tag = client.query("SHOW lock_timeout")
+        assert decode_rows(cols, rows) == [["2s"]]
+        client.query("RESET lock_timeout")
+        cols, rows, _tag = client.query("SHOW lock_timeout")
+        assert decode_rows(cols, rows) == [["60s"]]
+        # invalid values refused like PostgreSQL
+        with pytest.raises(PgError):
+            client.query("SET lock_timeout = 'abc'")
+        with pytest.raises(PgError):
+            client.query("SET lock_timeout = '-1s'")
+    finally:
+        client.close()
+
+
 # -- wire: ALTER COLUMN TYPE rebuild ---------------------------------------------
 
 def test_alter_column_type_rebuild(served):

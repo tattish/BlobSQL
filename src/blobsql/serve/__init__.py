@@ -245,8 +245,10 @@ _SHOW_FIXED_GUCS = {
 }
 
 # SET/RESET accepted as documented no-ops: benign session GUCs that
-# JDBC pools set defensively. Timeout GUCs are deliberately NOT here -
-# silently not enforcing a timeout would mislead, so they stay refused.
+# JDBC pools set defensively. lock_timeout is handled separately (it
+# maps to the write-lease wait, so it is enforced, not ignored);
+# statement_timeout stays refused - silently not cancelling a long
+# query would mislead.
 _SET_IGNORED_GUCS = {"application_name", "extra_float_digits",
                      "search_path", "time zone", "timezone",
                      "client_encoding", "standard_conforming_strings"}
@@ -255,6 +257,38 @@ _SET_IGNORED_GUCS = {"application_name", "extra_float_digits",
 def _guc_name(raw: str) -> str:
     """Normalize a GUC name: collapse whitespace, lowercase."""
     return " ".join(raw.split()).lower()
+
+
+_LOCK_TIMEOUT_UNITS = {"ms": 0.001, "s": 1.0, "min": 60.0,
+                       "h": 3600.0, "d": 86400.0}
+
+
+def _parse_lock_timeout(raw: str) -> float:
+    """Parse a PostgreSQL lock_timeout value to seconds.
+
+    Accepts the unit suffixes ms/s/min/h/d; a bare number is
+    milliseconds, as in PostgreSQL. Returns 0.0 for "0" (disabled).
+    Raises InvalidParameterValue on anything else.
+    """
+    s = raw.strip().strip("'").strip('"').strip().lower()
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*(ms|s|min|h|d)?", s)
+    if not m:
+        raise InvalidParameterValue(
+            f"invalid value for parameter \"lock_timeout\": "
+            f"\"{raw.strip()}\"")
+    return float(m.group(1)) * _LOCK_TIMEOUT_UNITS[m.group(2) or "ms"]
+
+
+def _format_lock_timeout(seconds: float) -> str:
+    """Format seconds the way PostgreSQL displays lock_timeout."""
+    if seconds <= 0:
+        return "0"
+    if seconds == int(seconds):
+        return f"{int(seconds)}s"
+    ms = seconds * 1000
+    if ms == int(ms):
+        return f"{int(ms)}ms"
+    return f"{seconds}s"
 
 
 def _guc_to_consistency(value: str, wal: bool) -> str:
@@ -1081,6 +1115,13 @@ class ConnectionState:
         self.synchronous_commit = ("remote_apply" if backend.wal_sync
                                    else "on")
         self.tx_synchronous_commit: str | None = None
+        # lock_timeout GUC: session value plus a SET LOCAL override for
+        # the current transaction, in seconds (None = use the backend's
+        # lease_wait default; 0 = disabled, also the default). Maps to
+        # the write-lease wait, which fails with 55P03 on expiry - the
+        # same SQLSTATE PostgreSQL raises for lock_timeout.
+        self.lock_timeout: float | None = None
+        self.tx_lock_timeout: float | None = None
 
     @property
     def in_tx(self) -> bool:
@@ -1198,6 +1239,19 @@ class Backend:
             return state.tx_synchronous_commit
         return state.synchronous_commit
 
+    def _lease_wait_for(self, state: "ConnectionState") -> float:
+        """Write-lease wait for this connection: the lock_timeout GUC
+        when set (SET LOCAL override inside a transaction, else the
+        session value), else the backend default. 0 (PostgreSQL's
+        "disabled") falls back to the backend default - blobsql always
+        bounds the wait rather than waiting forever."""
+        value = state.lock_timeout
+        if state.in_tx and state.tx_lock_timeout is not None:
+            value = state.tx_lock_timeout
+        if not value:
+            return self.lease_wait
+        return value
+
     def _consistency_for(self, state: "ConnectionState") -> str:
         """WriteSession consistency for this connection's current GUC
         value, mapped through the active write mode (WAL vs Phase 1)."""
@@ -1223,6 +1277,13 @@ class Backend:
                 return Result(columns=["synchronous_commit"],
                               rows=[(self._guc_value(state),)],
                               tag="SHOW", keyword=keyword)
+            if name == "lock_timeout":
+                # The effective wait a lock (write-lease) acquisition
+                # can take on this connection.
+                return Result(columns=["lock_timeout"],
+                              rows=[(_format_lock_timeout(
+                                  self._lease_wait_for(state)),)],
+                              tag="SHOW", keyword=keyword)
             if name in _SHOW_FIXED_GUCS:
                 return Result(columns=[name.replace(" ", "_")],
                               rows=[(_SHOW_FIXED_GUCS[name],)],
@@ -1241,6 +1302,10 @@ class Backend:
                 if state.in_tx:
                     state.tx_synchronous_commit = None
                 state.synchronous_commit = default
+                return Result(tag="RESET", keyword=keyword)
+            if name == "lock_timeout":
+                state.tx_lock_timeout = None
+                state.lock_timeout = None
                 return Result(tag="RESET", keyword=keyword)
             if name in _SET_IGNORED_GUCS:
                 return Result(tag="RESET", keyword=keyword)
@@ -1262,6 +1327,22 @@ class Backend:
         scope, raw_name, raw_value = m.groups()
         name = _guc_name(raw_name)
         if name in _SET_IGNORED_GUCS:
+            return Result(tag="SET", keyword=keyword)
+        if name == "lock_timeout":
+            # Enforced as the write-lease wait (55P03 on expiry), the
+            # blobsql equivalent of PostgreSQL's lock wait.
+            seconds = _parse_lock_timeout(raw_value)
+            scope = (scope or "").upper()
+            if scope == "LOCAL":
+                if state.in_tx:
+                    state.tx_lock_timeout = seconds
+                # outside a transaction: no-op (PG emits a warning)
+            elif scope == "SESSION":
+                state.lock_timeout = seconds
+            elif state.in_tx:
+                state.tx_lock_timeout = seconds  # bare SET in tx = LOCAL
+            else:
+                state.lock_timeout = seconds
             return Result(tag="SET", keyword=keyword)
         if name != "synchronous_commit":
             raise InvalidParameterValue(
@@ -1371,7 +1452,7 @@ class Backend:
                                owner=state.user or None,
                                consistency=self._consistency_for(state),
                                lease_ttl=self.tx_lease_ttl,
-                               lease_wait=self.lease_wait,
+                               lease_wait=self._lease_wait_for(state),
                                wal=self.wal, delta=self.wal,
                                wal_self_apply_threshold=self.wal_self_apply,
                                wal_fold_timeout=self.wal_sync_timeout,
@@ -1487,6 +1568,7 @@ class Backend:
         state.tx_open = False
         state.tx_failed = False
         state.tx_synchronous_commit = None
+        state.tx_lock_timeout = None
         state.tx_log = None
         state.tx_replaying = False
 
@@ -1759,7 +1841,7 @@ class Backend:
         with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
                           consistency=self._consistency_for(state),
-                          lease_wait=self.lease_wait) as session:
+                          lease_wait=self._lease_wait_for(state)) as session:
             conn = session.connect()
             self._prepare_conn(conn, state.wire_name)
             try:
@@ -2173,7 +2255,7 @@ class Backend:
         with WriteSession(state.container, state.db_name,
                           owner=state.user or None,
                           consistency=self._consistency_for(state),
-                          lease_wait=self.lease_wait) as session:
+                          lease_wait=self._lease_wait_for(state)) as session:
             conn = session.connect()
             self._prepare_conn(conn, state.wire_name)
             try:
